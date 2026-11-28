@@ -93,7 +93,7 @@ Set these environment variables in PowerShell before running Cargo.
 ```powershell
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
 $env:OPENSSL_SRC_PERL = "C:\Strawberry\perl\bin\perl.exe"
-$env:CL = "/utf-8"
+$env:CL = "-utf-8"
 $env:CARGO_NET_GIT_FETCH_WITH_CLI = "true"
 ```
 
