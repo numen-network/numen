@@ -17,7 +17,7 @@ runs:
         {
           echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin"
           echo "OPENSSL_SRC_PERL=C:\\Strawberry\\perl\\bin\\perl.exe"
-          echo "CL=/utf-8"
+          echo "CL=-utf-8"
           echo "CARGO_NET_GIT_FETCH_WITH_CLI=true"
         } >> "$GITHUB_ENV"
         rustup target add wasm32v1-none
