@@ -6,12 +6,13 @@
 
 mod common;
 
-use codec::Decode;
-use common::{new_test_ext, preset_ext};
+use codec::{Decode, Encode};
+use common::{grant_qualified_identity, new_test_ext, preset_ext};
 use frame_support::{
 	__private::metadata::{RuntimeMetadata, RuntimeMetadataPrefixed},
-	assert_ok,
+	assert_noop, assert_ok,
 	traits::{
+		schedule::DispatchTime,
 		tokens::fungible::{InspectHold, Mutate},
 		EnsureOrigin, OriginTrait,
 	},
@@ -19,15 +20,16 @@ use frame_support::{
 };
 use numen_runtime::{
 	balances_erc20::IBalancesErc20,
-	configs::governance::{pallet_custom_origins, TracksInfo, TreasurySpender},
+	configs::governance::{pallet_custom_origins, Submitter, TracksInfo, TreasurySpender},
 	dispatch_precompile::IDispatch,
-	Balance, Balances, Preimage, Revive, Runtime, RuntimeCall, RuntimeHoldReason, RuntimeOrigin,
-	Vesting, UNIT,
+	Balance, Balances, OriginCaller, Preimage, Referenda, Revive, Runtime, RuntimeCall,
+	RuntimeHoldReason, RuntimeOrigin, Vesting, UNIT,
 };
 use pallet_referenda::TracksInfo as _;
 use pallet_revive::{precompiles::alloy::sol_types::SolCall, ExecConfig, TransactionLimits};
 use sp_core::{H160, U256};
 use sp_keyring::Sr25519Keyring;
+use sp_runtime::DispatchError;
 
 const FUNDS: Balance = 10_000 * UNIT;
 
@@ -55,6 +57,76 @@ fn published(pallet: &str, constant: &str) -> Vec<u8> {
 fn spend_caps() -> Vec<(u16, pallet_custom_origins::Origin, Balance)> {
 	Decode::decode(&mut &published("Origins", "SpendCaps")[..])
 		.expect("SpendCaps is published as a track keyed list of origins and ceilings")
+}
+
+fn track_origins() -> Vec<(u16, OriginCaller, Submitter)> {
+	Decode::decode(&mut &published("Origins", "TrackOrigins")[..])
+		.expect("TrackOrigins is published as a track keyed list of origins and submitters")
+}
+
+#[test]
+fn published_track_origins_cover_every_track_and_route_back() {
+	let published = track_origins();
+	assert!(!published.is_empty(), "TrackOrigins must not be empty");
+	let published_ids: Vec<u16> = published.iter().map(|(id, _, _)| *id).collect();
+	let track_ids: Vec<u16> = TracksInfo::tracks().map(|track| track.id).collect();
+	assert_eq!(published_ids, track_ids);
+
+	for (id, origin, _) in &published {
+		assert_eq!(TracksInfo::track_for(origin), Ok(*id), "track {id}");
+	}
+}
+
+#[test]
+fn published_track_submitters_match_referendum_submission_gate() {
+	let origins = track_origins();
+	assert!(!origins.is_empty(), "TrackOrigins must not be empty");
+
+	new_test_ext().execute_with(|| {
+		let plain = Sr25519Keyring::Alice.to_account_id();
+		let qualified = Sr25519Keyring::Bob.to_account_id();
+		let prime = Sr25519Keyring::Charlie.to_account_id();
+
+		for who in [&plain, &qualified, &prime] {
+			Balances::set_balance(who, FUNDS);
+		}
+		grant_qualified_identity(&qualified);
+		pallet_prime::Key::<Runtime>::put(&prime);
+
+		let call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+		let proposal =
+			frame_support::traits::Bounded::Inline(call.encode().try_into().expect("fits inline"));
+		let mut expected_count = pallet_referenda::ReferendumCount::<Runtime>::get();
+
+		for (_, origin, submitter) in origins {
+			let (allowed, rejected) = match submitter {
+				Submitter::QualifiedIdentity => (&qualified, &prime),
+				Submitter::Prime => (&prime, &qualified),
+			};
+			for unauthorized in [&plain, rejected] {
+				assert_noop!(
+					Referenda::submit(
+						RuntimeOrigin::signed(unauthorized.clone()),
+						Box::new(origin.clone()),
+						proposal.clone(),
+						DispatchTime::After(0),
+					),
+					DispatchError::BadOrigin,
+				);
+				assert_eq!(pallet_referenda::ReferendumCount::<Runtime>::get(), expected_count);
+			}
+			assert_ok!(Referenda::submit(
+				RuntimeOrigin::signed(allowed.clone()),
+				Box::new(origin),
+				proposal.clone(),
+				DispatchTime::After(0),
+			));
+			let index = expected_count;
+			expected_count += 1;
+			assert_eq!(pallet_referenda::ReferendumCount::<Runtime>::get(), expected_count);
+			assert!(pallet_referenda::ReferendumInfoFor::<Runtime>::contains_key(index));
+		}
+	});
 }
 
 /// The caps exist so a caller can size a proposal without submitting it. That
@@ -167,7 +239,6 @@ fn published_balances_erc20_is_where_the_token_answers() {
 /// published constant has to match where the precompile listens.
 #[test]
 fn published_dispatch_is_where_the_dispatcher_answers() {
-	use codec::Encode;
 	let address: H160 = Decode::decode(&mut &published("Precompiles", "Dispatch")[..])
 		.expect("Dispatch is published as a twenty byte address");
 

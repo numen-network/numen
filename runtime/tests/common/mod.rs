@@ -4,13 +4,32 @@
 
 use codec::Encode;
 use numen_runtime::{
-	check_nonce::CheckNonceKeepSigned, genesis_config_presets as presets, Runtime, RuntimeCall,
-	RuntimeGenesisConfig, SignedPayload, System, TxExtension, UncheckedExtrinsic,
+	check_nonce::CheckNonceKeepSigned, genesis_config_presets as presets,
+	identity_info::IdentityInfo, AccountId, Runtime, RuntimeCall, RuntimeGenesisConfig,
+	SignedPayload, System, TxExtension, UncheckedExtrinsic,
 };
+use pallet_identity::{Judgement, Registration};
 use sp_core::Pair;
 use sp_io::TestExternalities;
 use sp_keyring::Sr25519Keyring;
 use sp_runtime::{generic, generic::Era, BuildStorage, MultiAddress, MultiSignature};
+
+/// Seed a Reasonable judgement and social handle so `who` clears `QualifiedIdentity`.
+pub fn grant_qualified_identity(who: &AccountId) {
+	pallet_identity::IdentityOf::<Runtime>::insert(
+		who,
+		Registration {
+			judgements: vec![(0, Judgement::Reasonable)]
+				.try_into()
+				.expect("one judgement fits the bound"),
+			deposit: 0,
+			info: IdentityInfo {
+				x: b"qualified".to_vec().try_into().expect("handle fits the field bound"),
+				..Default::default()
+			},
+		},
+	);
+}
 
 /// Empty genesis with the block number advanced to 1 so events are recorded.
 pub fn new_test_ext() -> TestExternalities {
