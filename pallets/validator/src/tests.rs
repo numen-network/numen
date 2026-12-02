@@ -4,7 +4,10 @@ use crate::{
     ValidatorStatus,
 };
 use frame_support::{assert_noop, assert_ok, traits::Get};
-use sp_runtime::{traits::Dispatchable, BuildStorage, DispatchError, TokenError};
+use sp_runtime::{
+    traits::{Dispatchable, Hash},
+    BuildStorage, DispatchError, TokenError,
+};
 
 // region: lock
 
@@ -1382,6 +1385,166 @@ fn validator_dropped_after_purging_keys_rejoins_once_keys_restored() {
         assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
         assert_eq!(new_session(3), Some(vec![BOB, ALICE]));
         assert_eq!(DesiredValidators::<Test>::get().to_vec(), vec![BOB, ALICE]);
+    });
+}
+
+#[test]
+fn report_equivocation_rejects_duplicate_slot_replay() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        let report_id = sp_runtime::traits::BlakeTwo256::hash(b"set-1-round-1-alice");
+        assert!(!Validator::is_known_equivocation(&report_id));
+        assert!(Validator::report_equivocation(report_id, 1, &ALICE));
+        assert!(Validator::is_known_equivocation(&report_id));
+
+        new_session(2);
+        let first_deadline = RejoinCooldown::<Test>::get(ALICE).expect("cooldown set");
+        assert_eq!(first_deadline, 1 + cooldown);
+
+        System::set_block_number(first_deadline + 10);
+        System::reset_events();
+        assert!(!Validator::report_equivocation(report_id, 1, &ALICE));
+        assert_eq!(RejoinCooldown::<Test>::get(ALICE), Some(first_deadline));
+        assert!(System::events().is_empty());
+    });
+}
+
+#[test]
+fn report_equivocation_punishes_once_per_session_across_rounds() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        let round_one = sp_runtime::traits::BlakeTwo256::hash(b"set-1-round-1-alice");
+        let round_two = sp_runtime::traits::BlakeTwo256::hash(b"set-1-round-2-alice");
+        assert!(Validator::report_equivocation(round_one, 1, &ALICE));
+        new_session(2);
+        let first_deadline = RejoinCooldown::<Test>::get(ALICE).expect("cooldown set");
+
+        System::set_block_number(first_deadline + 1);
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        new_session(3);
+        System::reset_events();
+
+        System::set_block_number(first_deadline + 5 + cooldown);
+        assert!(Validator::report_equivocation(round_two, 1, &ALICE));
+        assert!(Validator::is_known_equivocation(&round_two));
+        assert_eq!(ValidatorLocks::<Test>::get(ALICE).unwrap().status, ValidatorStatus::Active);
+        assert!(RejoinCooldown::<Test>::get(ALICE).is_none());
+        assert!(System::events().is_empty());
+    });
+}
+
+#[test]
+fn request_exit_rejected_after_equivocation_reported() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        Validator::note_equivocation(&ALICE);
+        assert_noop!(
+            Validator::request_exit(RuntimeOrigin::signed(ALICE)),
+            Error::<Test>::InvalidStatus
+        );
+        assert_eq!(ValidatorLocks::<Test>::get(ALICE).unwrap().status, ValidatorStatus::Active);
+
+        new_session(2);
+        assert_eq!(ValidatorLocks::<Test>::get(ALICE).unwrap().status, ValidatorStatus::Kicked);
+        assert!(RejoinCooldown::<Test>::contains_key(ALICE));
+    });
+}
+
+#[test]
+fn equivocation_during_exit_kicks_and_sets_cooldown() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(ALICE)));
+        Validator::note_equivocation(&ALICE);
+        new_session(2);
+
+        assert_eq!(ValidatorLocks::<Test>::get(ALICE).unwrap().status, ValidatorStatus::Kicked);
+        assert!(RejoinCooldown::<Test>::contains_key(ALICE));
+        System::assert_has_event(
+            Event::ValidatorKicked { who: ALICE, reason: KickReason::Equivocation }.into(),
+        );
+    });
+}
+
+#[test]
+fn equivocation_after_relock_drops_pending_and_kicks() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(ALICE)));
+        new_session(2);
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert!(PendingValidators::<Test>::get().contains(&ALICE));
+
+        let report_id = sp_runtime::traits::BlakeTwo256::hash(b"trailing-session-alice");
+        assert!(Validator::report_equivocation(report_id, 2, &ALICE));
+        new_session(3);
+
+        assert_eq!(ValidatorLocks::<Test>::get(ALICE).unwrap().status, ValidatorStatus::Kicked);
+        assert!(!PendingValidators::<Test>::get().contains(&ALICE));
+        assert!(!DesiredValidators::<Test>::get().contains(&ALICE));
+        assert!(RejoinCooldown::<Test>::contains_key(ALICE));
+    });
+}
+
+#[test]
+fn historical_equivocation_after_lock_expiry_sets_cooldown_and_emits_event() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let lock_duration: u64 = <Test as crate::Config>::LockDuration::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(EXEMPT)));
+        new_session(2);
+
+        run_to_block(1 + lock_duration);
+        assert!(ValidatorLocks::<Test>::get(ALICE).is_none());
+        assert!(ValidatorLocks::<Test>::get(EXEMPT).is_none());
+        System::reset_events();
+
+        let now = System::block_number();
+        let alice_report = sp_runtime::traits::BlakeTwo256::hash(b"hist-alice");
+        let exempt_report = sp_runtime::traits::BlakeTwo256::hash(b"hist-exempt");
+        assert!(Validator::report_equivocation(alice_report, 1, &ALICE));
+        assert!(Validator::report_equivocation(exempt_report, 1, &EXEMPT));
+
+        assert_eq!(RejoinCooldown::<Test>::get(ALICE), Some(now + cooldown));
+        assert_eq!(RejoinCooldown::<Test>::get(EXEMPT), Some(now + cooldown));
+        System::assert_has_event(Event::EquivocationReported { who: ALICE }.into());
+        System::assert_has_event(Event::EquivocationReported { who: EXEMPT }.into());
     });
 }
 

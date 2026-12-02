@@ -731,6 +731,16 @@ where
 /// set via the existing session manager logic.
 pub struct GrandpaOffenceReporter;
 
+impl GrandpaOffenceReporter {
+	fn report_id<O: sp_staking::offence::Offence<(AccountId, ())>>(
+		time_slot: &O::Slot,
+		offender: &AccountId,
+	) -> crate::Hash {
+		use sp_runtime::traits::Hash as _;
+		<Runtime as frame_system::Config>::Hashing::hash_of(&(O::ID, time_slot, offender))
+	}
+}
+
 impl<O>
 	sp_staking::offence::ReportOffence<AccountId, (AccountId, ()), O>
 	for GrandpaOffenceReporter
@@ -741,14 +751,33 @@ where
 		_reporters: alloc::vec::Vec<AccountId>,
 		offence: O,
 	) -> Result<(), sp_staking::offence::OffenceError> {
+		let slot = offence.slot();
+		let session_index = offence.session_index();
+		let mut any_new = false;
 		for (offender, _) in offence.offenders() {
-			pallet_validator::Pallet::<Runtime>::note_equivocation(&offender);
+			let report_id = Self::report_id::<O>(&slot, &offender);
+			if pallet_validator::Pallet::<Runtime>::report_equivocation(
+				report_id,
+				session_index,
+				&offender,
+			) {
+				any_new = true;
+			}
 		}
-		Ok(())
+		if any_new {
+			Ok(())
+		} else {
+			Err(sp_staking::offence::OffenceError::DuplicateReport)
+		}
 	}
 
-	fn is_known_offence(_offenders: &[(AccountId, ())], _time_slot: &O::Slot) -> bool {
-		false
+	fn is_known_offence(offenders: &[(AccountId, ())], time_slot: &O::Slot) -> bool {
+		!offenders.is_empty()
+			&& offenders.iter().all(|(offender, _)| {
+				pallet_validator::Pallet::<Runtime>::is_known_equivocation(
+					&Self::report_id::<O>(time_slot, offender),
+				)
+			})
 	}
 }
 
