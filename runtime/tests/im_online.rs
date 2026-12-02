@@ -6,16 +6,23 @@
 mod common;
 
 use codec::Encode;
-use common::new_test_ext;
-use frame_support::{assert_ok, traits::OneSessionHandler, WeakBoundedVec};
+use common::{grant_qualified_identity, new_test_ext, preset_ext};
+use frame_support::{
+	assert_ok,
+	traits::{tokens::fungible::Mutate, Get, OneSessionHandler},
+	WeakBoundedVec,
+};
 use frame_system::offchain::CreateAuthorizedTransaction;
 use numen_runtime::{
-	AccountId, Executive, ImOnline, Runtime, RuntimeCall, RuntimeEvent, System, UncheckedExtrinsic,
+	AccountId, Balances, Executive, ImOnline, Runtime, RuntimeCall, RuntimeEvent, RuntimeOrigin,
+	Session, SessionKeys, System, UncheckedExtrinsic, Validator, UNIT,
 };
 use pallet_im_online::sr25519::AuthorityId as ImOnlineId;
 use pallet_validator::{LockInfo, ValidatorLocks, ValidatorStatus};
+use sp_consensus_grandpa::AuthorityId as GrandpaId;
 use sp_core::Pair;
-use sp_keyring::Sr25519Keyring;
+use sp_genesis_builder::DEV_RUNTIME_PRESET;
+use sp_keyring::{Ed25519Keyring, Sr25519Keyring};
 use sp_runtime::transaction_validity::{
 	InvalidTransaction, TransactionSource, TransactionValidityError,
 };
@@ -148,5 +155,94 @@ fn a_heartbeat_signed_with_another_key_is_rejected() {
 		assert_eq!(Executive::apply_extrinsic(forged).map(|_| ()), bad_proof);
 
 		assert!(!pallet_im_online::ReceivedHeartbeats::<Runtime>::contains_key(session, 0));
+	});
+}
+
+#[test]
+fn session_rotation_tracks_sitting_validators_across_lag() {
+	let mut ext = preset_ext(DEV_RUNTIME_PRESET);
+	ext.execute_with(|| {
+		System::set_block_number(1);
+		let alice = Sr25519Keyring::Alice.to_account_id();
+		let bob = Sr25519Keyring::Bob.to_account_id();
+		let threshold: u32 = <Runtime as pallet_validator::Config>::OfflineThreshold::get();
+
+		let stake: numen_runtime::Balance = <Runtime as pallet_validator::Config>::LockAmount::get();
+		Balances::set_balance(&bob, stake + 10 * UNIT);
+		grant_qualified_identity(&bob);
+		let keys = SessionKeys {
+			grandpa: GrandpaId::from(Ed25519Keyring::Bob.public()),
+			im_online: ImOnlineId::from(Sr25519Keyring::Bob.public()),
+		};
+		pallet_session::NextKeys::<Runtime>::insert(&bob, keys);
+		assert_ok!(Validator::lock(RuntimeOrigin::signed(bob.clone())));
+
+		// Ending Session 0 promotes Bob into DesiredValidators and QueuedKeys.
+		// Session 1 still seats only Alice.
+		pallet_im_online::AuthoredBlocks::<Runtime>::insert(0, &alice, 1);
+		Session::rotate_session();
+		assert_eq!(pallet_session::Validators::<Runtime>::get(), vec![alice.clone()]);
+		assert_eq!(
+			pallet_validator::DesiredValidators::<Runtime>::get().to_vec(),
+			vec![alice.clone(), bob.clone()],
+		);
+
+		// Bob misses heartbeats while waiting in QueuedKeys during Session 1.
+		// Rotating into Session 2 keeps Bob Active and seats both validators.
+		pallet_im_online::AuthoredBlocks::<Runtime>::insert(1, &alice, 1);
+		Session::rotate_session();
+		assert_eq!(ValidatorLocks::<Runtime>::get(&bob).unwrap().status, ValidatorStatus::Active);
+		assert_eq!(
+			pallet_session::Validators::<Runtime>::get(),
+			vec![alice.clone(), bob.clone()],
+		);
+
+		// Bob requests exit in Session 2. Rotating into Session 3 drops Bob from
+		// DesiredValidators while he finishes Session 3 in Session::Validators.
+		assert_ok!(Validator::request_exit(RuntimeOrigin::signed(bob.clone())));
+		pallet_im_online::AuthoredBlocks::<Runtime>::insert(2, &alice, 1);
+		Session::rotate_session();
+		assert_eq!(
+			pallet_validator::DesiredValidators::<Runtime>::get().to_vec(),
+			vec![alice.clone()],
+		);
+		assert_eq!(
+			pallet_session::Validators::<Runtime>::get(),
+			vec![alice.clone(), bob.clone()],
+		);
+
+		// Bob relocks during his trailing Session 3 and misses heartbeats.
+		// PendingValidators membership excludes him from offline reporting.
+		System::reset_events();
+		assert_ok!(Validator::lock(RuntimeOrigin::signed(bob.clone())));
+		pallet_im_online::AuthoredBlocks::<Runtime>::insert(3, &alice, 1);
+		Session::rotate_session();
+		assert_eq!(offline_report(), None);
+		assert!(all_good());
+		assert_eq!(ValidatorLocks::<Runtime>::get(&bob).unwrap().status, ValidatorStatus::Active);
+		assert_eq!(pallet_session::Validators::<Runtime>::get(), vec![alice.clone()]);
+		assert_eq!(
+			pallet_validator::DesiredValidators::<Runtime>::get().to_vec(),
+			vec![alice.clone(), bob.clone()],
+		);
+
+		// Session 4 finishes the QueuedKeys wait and seats Bob in Session 5.
+		pallet_im_online::AuthoredBlocks::<Runtime>::insert(4, &alice, 1);
+		Session::rotate_session();
+		assert_eq!(
+			pallet_session::Validators::<Runtime>::get(),
+			vec![alice.clone(), bob.clone()],
+		);
+
+		// Missing `threshold` consecutive sitting sessions kicks Bob on the final one.
+		for offset in 0..threshold {
+			assert_eq!(
+				ValidatorLocks::<Runtime>::get(&bob).unwrap().status,
+				ValidatorStatus::Active,
+			);
+			pallet_im_online::AuthoredBlocks::<Runtime>::insert(5 + offset, &alice, 1);
+			Session::rotate_session();
+		}
+		assert_eq!(ValidatorLocks::<Runtime>::get(&bob).unwrap().status, ValidatorStatus::Kicked);
 	});
 }

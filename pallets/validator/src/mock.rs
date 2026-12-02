@@ -63,14 +63,18 @@ parameter_types! {
 	pub const TestLockId: LockIdentifier = *b"validatr";
 	pub static MissingSessionKeys: alloc::collections::BTreeSet<AccountId> =
 		alloc::collections::BTreeSet::new();
+	pub static SittingValidators: alloc::vec::Vec<AccountId> = alloc::vec::Vec::new();
 }
 
-/// Mock `SessionInterface` whose `has_keys` answer is driven by the
-/// `MissingSessionKeys` static, allowing tests to flip the response per case.
+/// Mock `SessionInterface` driven by `MissingSessionKeys` and `SittingValidators`.
 pub struct MockSession;
 impl SessionInterface<AccountId> for MockSession {
 	fn has_keys(who: &AccountId) -> bool {
 		!MissingSessionKeys::get().contains(who)
+	}
+
+	fn validators() -> alloc::vec::Vec<AccountId> {
+		SittingValidators::get()
 	}
 }
 
@@ -113,6 +117,9 @@ pub const CHARLIE: AccountId = 3;
 pub const EXEMPT: AccountId = 4;
 
 pub fn new_test_ext(balances: Vec<(AccountId, Balance)>) -> sp_io::TestExternalities {
+	MissingSessionKeys::set(alloc::collections::BTreeSet::new());
+	UnqualifiedIdentities::set(alloc::collections::BTreeSet::new());
+	SittingValidators::set(alloc::vec::Vec::new());
 	let mut t = frame_system::GenesisConfig::<Test>::default()
 		.build_storage()
 		.unwrap();
@@ -147,5 +154,35 @@ pub fn new_session(index: u32) -> Option<alloc::vec::Vec<AccountId>> {
 		<crate::Pallet<Test> as pallet_session::historical::SessionManager<AccountId, ()>>::new_session(
 			index,
 		);
-	vec.map(|v| v.into_iter().map(|(account, _)| account).collect())
+	let promoted = vec.map(|v| {
+		v.into_iter()
+			.map(|(account, _)| account)
+			.collect::<alloc::vec::Vec<_>>()
+	});
+	if let Some(ref next) = promoted {
+		SittingValidators::set(next.clone());
+	}
+	promoted
+}
+
+/// Simulates `pallet_session::rotate_session` with its one-session `QueuedKeys` lag.
+pub fn rotate_session(
+	ending_index: u32,
+	queued: &mut alloc::vec::Vec<AccountId>,
+) -> Option<alloc::vec::Vec<AccountId>> {
+	end_session(ending_index);
+	SittingValidators::set(queued.clone());
+	let next = <crate::Pallet<Test> as pallet_session::historical::SessionManager<
+		AccountId,
+		(),
+	>>::new_session(ending_index + 2)
+	.map(|v| {
+		v.into_iter()
+			.map(|(account, _)| account)
+			.collect::<alloc::vec::Vec<_>>()
+	});
+	if let Some(ref planned) = next {
+		*queued = planned.clone();
+	}
+	next
 }
