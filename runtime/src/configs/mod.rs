@@ -574,6 +574,7 @@ impl pallet_validator::Config for Runtime {
 	#[allow(clippy::identity_op)]
 	type RenewInterval = ConstU32<{ 1 * DAYS }>;
 	type OfflineThreshold = ConstU32<6>;
+	type OfflineSlashWindow = ConstU32<{ 30 * DAYS }>;
 	#[allow(clippy::identity_op)]
 	type RejoinCooldownPeriod = ConstU32<{ 1 * DAYS }>;
 	type WeightInfo = pallet_validator::weights::SubstrateWeight<Runtime>;
@@ -601,6 +602,7 @@ impl pallet_validator::Config for Runtime {
 	type MaxValidators = ConstU32<4>;
 	type RenewInterval = ConstU32<{ 3 * MINUTES }>;
 	type OfflineThreshold = ConstU32<1>;
+	type OfflineSlashWindow = ConstU32<{ 30 * DAYS }>;
 	type RejoinCooldownPeriod = ConstU32<{ SessionPeriod::get() + 5 * MINUTES }>;
 	type WeightInfo = pallet_validator::weights::SubstrateWeight<Runtime>;
 	#[cfg(feature = "runtime-benchmarks")]
@@ -617,6 +619,10 @@ impl pallet_validator::SessionInterface<AccountId> for ValidatorSessionAdapter {
 
 	fn validators() -> alloc::vec::Vec<AccountId> {
 		pallet_session::Validators::<Runtime>::get()
+	}
+
+	fn current_index() -> u32 {
+		pallet_session::CurrentIndex::<Runtime>::get()
 	}
 }
 
