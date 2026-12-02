@@ -7,29 +7,34 @@
 mod common;
 
 use codec::{Decode, Encode};
-use common::{grant_qualified_identity, new_test_ext, preset_ext};
+use common::{grant_qualified_identity, new_test_ext, preset_ext, signed_immortal};
 use frame_support::{
 	__private::metadata::{RuntimeMetadata, RuntimeMetadataPrefixed},
 	assert_noop, assert_ok,
 	traits::{
 		schedule::DispatchTime,
 		tokens::fungible::{InspectHold, Mutate},
-		EnsureOrigin, OriginTrait,
+		EnsureOrigin, Hooks, OriginTrait,
 	},
 	weights::Weight,
 };
 use numen_runtime::{
 	balances_erc20::IBalancesErc20,
-	configs::governance::{pallet_custom_origins, Submitter, TracksInfo, TreasurySpender},
+	configs::{
+		governance::{pallet_custom_origins, Submitter, TracksInfo, TreasurySpender},
+		MINER_FEE_SHARE, ValidatorPotAccount,
+	},
 	dispatch_precompile::IDispatch,
-	Balance, Balances, OriginCaller, Preimage, Referenda, Revive, Runtime, RuntimeCall,
-	RuntimeHoldReason, RuntimeOrigin, Vesting, UNIT,
+	AccountId, Authorship, Balance, Balances, BlockReward, Executive, OriginCaller, Preimage,
+	Referenda, Revive, Runtime, RuntimeCall, RuntimeHoldReason, RuntimeOrigin, System, Vesting,
+	UNIT,
 };
 use pallet_referenda::TracksInfo as _;
 use pallet_revive::{precompiles::alloy::sol_types::SolCall, ExecConfig, TransactionLimits};
+use sp_consensus_pow::POW_ENGINE_ID;
 use sp_core::{H160, U256};
 use sp_keyring::Sr25519Keyring;
-use sp_runtime::DispatchError;
+use sp_runtime::{Digest, DigestItem, DispatchError};
 
 const FUNDS: Balance = 10_000 * UNIT;
 
@@ -265,5 +270,37 @@ fn published_dispatch_is_where_the_dispatcher_answers() {
 
 		assert!(!output.did_revert());
 		assert_eq!(Vesting::vesting(bob).map(|s| s.len()), Some(1));
+	});
+}
+
+#[test]
+fn published_validator_reward_pot_receives_block_rewards_and_fees() {
+	let pot: AccountId = Decode::decode(&mut &published("Validator", "RewardPot")[..])
+		.expect("Validator.RewardPot is published as an AccountId");
+	assert_eq!(pot, ValidatorPotAccount::get());
+
+	preset_ext(sp_genesis_builder::DEV_RUNTIME_PRESET).execute_with(|| {
+		let miner = Sr25519Keyring::Bob.to_account_id();
+		let payer = Sr25519Keyring::Alice.to_account_id();
+		let digest = Digest { logs: vec![DigestItem::PreRuntime(POW_ENGINE_ID, miner.encode())] };
+
+		System::initialize(&1, &System::parent_hash(), &digest);
+		frame_system::BlockHash::<Runtime>::insert(0, System::parent_hash());
+		let _ = Authorship::on_initialize(1);
+
+		let payer_before = Balances::free_balance(&payer);
+		let xt = signed_immortal(
+			Sr25519Keyring::Alice,
+			0,
+			RuntimeCall::System(frame_system::Call::remark { remark: vec![] }),
+		);
+		assert_ok!(Executive::apply_extrinsic(xt).expect("remark executes"));
+		let fee_paid = payer_before - Balances::free_balance(&payer);
+		assert!(fee_paid > 0);
+
+		BlockReward::on_finalize(1);
+
+		let expected_pot_fee = fee_paid - MINER_FEE_SHARE * fee_paid;
+		assert_eq!(Balances::free_balance(&pot), 20 * UNIT + expected_pot_fee);
 	});
 }

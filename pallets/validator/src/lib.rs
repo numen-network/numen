@@ -20,11 +20,15 @@ extern crate alloc;
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use frame_support::{
-    traits::{Currency, Get, LockableCurrency},
+    traits::{
+        fungible::{Inspect as FungibleInspect, Mutate as FungibleMutate},
+        tokens::{Fortitude, Preservation},
+        Currency, Defensive, Get, LockableCurrency,
+    },
     BoundedVec,
 };
 use scale_info::TypeInfo;
-use sp_runtime::traits::{Saturating, Zero};
+use sp_runtime::traits::{CheckedDiv, Saturating, Zero};
 
 /// Runtime adapter that lets `pallet-validator` query `pallet-session`
 /// without taking a hard dependency on it.
@@ -114,8 +118,9 @@ pub mod pallet {
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        /// Currency used for validator stake locking.
-        type Currency: LockableCurrency<Self::AccountId, Moment = BlockNumberFor<Self>>;
+        /// Currency used for validator stake locking and session reward payouts.
+        type Currency: LockableCurrency<Self::AccountId, Moment = BlockNumberFor<Self>>
+            + FungibleMutate<Self::AccountId, Balance = BalanceOf<Self>>;
 
         /// Adapter bridging session key lookups, the sitting validator list, and the session index.
         type SessionInterface: SessionInterface<Self::AccountId>;
@@ -167,6 +172,10 @@ pub mod pallet {
         /// Blocks a kicked validator must wait before staking again.
         #[pallet::constant]
         type RejoinCooldownPeriod: Get<BlockNumberFor<Self>>;
+
+        /// Account holding block rewards and transaction fees for session payout.
+        #[pallet::constant]
+        type RewardPot: Get<Self::AccountId>;
 
         /// Weight information for extrinsics in this pallet.
         type WeightInfo: WeightInfo;
@@ -746,6 +755,55 @@ impl<T: Config> Pallet<T> {
         true
     }
 
+    /// Split the reducible balance of `RewardPot` equally across validators
+    /// sitting in the ending session that remain `Active` in `desired` and were
+    /// neither reported offline nor flagged for equivocation.
+    fn distribute_session_rewards(
+        sitting: &[T::AccountId],
+        desired: &alloc::collections::BTreeSet<&T::AccountId>,
+    ) {
+        let eligible: alloc::vec::Vec<&T::AccountId> = sitting
+            .iter()
+            .filter(|who| {
+                desired.contains(who)
+                    && ValidatorLocks::<T>::get(*who)
+                        .is_some_and(|info| info.status == ValidatorStatus::Active)
+                    && !OfflineThisSession::<T>::contains_key(*who)
+                    && !EquivocationThisSession::<T>::contains_key(*who)
+            })
+            .collect();
+        let Ok(count_u32) = u32::try_from(eligible.len()) else {
+            return;
+        };
+        if count_u32 == 0 {
+            return;
+        }
+
+        let pot = T::RewardPot::get();
+        let distributable = <T::Currency as FungibleInspect<T::AccountId>>::reducible_balance(
+            &pot,
+            Preservation::Preserve,
+            Fortitude::Polite,
+        );
+        let count = BalanceOf::<T>::from(count_u32);
+        let Some(share) = distributable.checked_div(&count) else {
+            return;
+        };
+        if share.is_zero() {
+            return;
+        }
+
+        for who in eligible {
+            let _ = <T::Currency as FungibleMutate<T::AccountId>>::transfer(
+                &pot,
+                who,
+                share,
+                Preservation::Preserve,
+            )
+            .defensive();
+        }
+    }
+
     /// Apply deferred GRANDPA equivocation kicks at a session boundary.
     ///
     /// For each account flagged via `note_equivocation` during the session,
@@ -918,9 +976,10 @@ impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
 
     fn end_session(_end_index: u32) {
         let sitting = T::SessionInterface::validators();
-        Self::process_equivocations();
         let desired_vec = DesiredValidators::<T>::get();
         let desired: alloc::collections::BTreeSet<&T::AccountId> = desired_vec.iter().collect();
+        Self::distribute_session_rewards(&sitting, &desired);
+        Self::process_equivocations();
         Self::process_offline_counters(&sitting, &desired);
     }
 

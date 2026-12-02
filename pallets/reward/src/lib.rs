@@ -1,10 +1,11 @@
 //! Block reward pallet.
 //!
-//! Resolves the block author (miner) through `FindAuthor`, then mints a halving
-//! reward to their account on each block. The reward starts at `InitialReward`
-//! and halves every `HalvingInterval` blocks, so total mined issuance is the
-//! geometric sum `2 * InitialReward * HalvingInterval`, capping emission
-//! without any on-chain supply check.
+//! Resolves the PoW block author through `FindAuthor`, then splits a halving
+//! gross reward between the author and `ValidatorPot` on each block. The gross
+//! reward starts at `InitialReward` and halves every `HalvingInterval` blocks.
+//! While the block height sits below `BurnUntil`, half of the validator share
+//! stays unminted. Once `BurnUntil` is reached, total emission per block equals
+//! the full gross reward.
 //!
 //! Orphan and uncle blocks receive no reward because their state changes
 //! are never applied to the canonical chain.
@@ -27,10 +28,10 @@ pub mod pallet {
     use crate::weights::WeightInfo;
     use frame_support::{
         pallet_prelude::*,
-        traits::{Currency, FindAuthor},
+        traits::{Currency, FindAuthor, Imbalance},
     };
     use frame_system::pallet_prelude::*;
-    use sp_runtime::traits::{One, Zero};
+    use sp_runtime::traits::{One, Saturating, Zero};
 
     type BalanceOf<T> =
         <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
@@ -43,7 +44,10 @@ pub mod pallet {
         /// Resolves the block author from the pre-runtime digest.
         type FindAuthor: FindAuthor<Self::AccountId>;
 
-        /// Reward for the first halving period (in smallest units).
+        /// Account that collects the validator share of each block reward.
+        type ValidatorPot: Get<Self::AccountId>;
+
+        /// Gross block reward for the first halving period (in smallest units).
         #[pallet::constant]
         type InitialReward: Get<BalanceOf<Self>>;
 
@@ -55,26 +59,49 @@ pub mod pallet {
         type WeightInfo: WeightInfo;
     }
 
-    const STORAGE_VERSION: StorageVersion = StorageVersion::new(0);
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
     #[pallet::pallet]
     #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
 
+    /// Block height at which the post-upgrade quarter-reward burn ends.
+    #[pallet::storage]
+    pub type BurnUntil<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
+
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
-        // `on_finalize` has no way to report what it spent, so the author
-        // payout is paid for up front here.
+        // `on_finalize` has no way to report what it spent, so the block
+        // reward payout is paid for up front here.
         fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
             T::WeightInfo::on_finalize()
         }
 
         fn on_finalize(n: BlockNumberFor<T>) {
-            if let Some(author) = Self::find_author() {
-                let reward = Self::block_reward(n);
-                if !reward.is_zero() {
-                    let _ = T::Currency::deposit_creating(&author, reward);
-                }
+            let Some(author) = Self::find_author() else {
+                return;
+            };
+            let reward = Self::block_reward(n);
+            if reward.is_zero() {
+                return;
+            }
+            let two = BalanceOf::<T>::from(2u32);
+            let four = BalanceOf::<T>::from(4u32);
+            let miner_reward = reward / two;
+            let pot_reward = if n < BurnUntil::<T>::get() {
+                reward / four
+            } else {
+                reward.saturating_sub(miner_reward)
+            };
+            let mut issued = <T::Currency as Currency<T::AccountId>>::PositiveImbalance::default();
+            if !miner_reward.is_zero() {
+                issued.subsume(T::Currency::deposit_creating(&author, miner_reward));
+            }
+            if !pot_reward.is_zero() {
+                issued.subsume(T::Currency::deposit_creating(
+                    &T::ValidatorPot::get(),
+                    pot_reward,
+                ));
             }
         }
     }

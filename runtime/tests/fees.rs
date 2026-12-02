@@ -1,9 +1,9 @@
 //! Fee routing and calibration. Transaction fees split between the PoW author
-//! from the block digest and the treasury, and tips reach the author whole. A
-//! block without an author pays everything to the treasury. At the fee anchor
-//! the weight and byte prices are the published unit prices, every preset
-//! starts there, and filling a block on either dimension raises the next
-//! block's price.
+//! from the block digest and the validator pot, and tips reach the author
+//! whole. A block without an author pays everything to the validator pot. At
+//! the fee anchor the weight and byte prices are the published unit prices,
+//! every preset starts there, and filling a block on either dimension raises
+//! the next block's price.
 
 mod common;
 
@@ -23,7 +23,7 @@ use frame_support::{
 use numen_runtime::{
 	configs::{
 		DealWithFees, FullnessFeeUpdate, RuntimeBlockLength, RuntimeBlockWeights,
-		TreasuryAccount, FEE_ANCHOR, LENGTH_FEE, MINER_FEE_SHARE, WEIGHT_FEE,
+		ValidatorPotAccount, FEE_ANCHOR, LENGTH_FEE, MINER_FEE_SHARE, WEIGHT_FEE,
 	},
 	genesis_config_presets as presets, AccountId, Balance, Balances, Runtime, System,
 	TransactionPayment, UNIT,
@@ -65,7 +65,7 @@ fn fee_credit(
 }
 
 #[test]
-fn substrate_fees_split_between_the_author_and_the_treasury() {
+fn substrate_fees_split_between_the_author_and_the_validator_pot() {
 	new_test_ext().execute_with(|| {
 		let author = miner();
 		set_pow_author(&author);
@@ -83,9 +83,9 @@ fn substrate_fees_split_between_the_author_and_the_treasury() {
 			"the digest author keeps its share and no more",
 		);
 		assert_eq!(
-			Balances::free_balance(TreasuryAccount::get()),
+			Balances::free_balance(ValidatorPotAccount::get()),
 			fee - kept,
-			"what the author does not keep funds the treasury",
+			"what the author does not keep funds the validator pot",
 		);
 		assert_eq!(Balances::total_issuance(), issuance_before, "no part of the fee burns");
 	});
@@ -117,6 +117,7 @@ fn substrate_tips_reach_the_author_whole() {
 		set_pow_author(&author);
 		let payer = Sr25519Keyring::Alice.to_account_id();
 		Balances::set_balance(&payer, CALLER_FUNDS);
+		let issuance_before = Balances::total_issuance();
 		let fee = UNIT;
 		let tip = UNIT;
 
@@ -129,11 +130,17 @@ fn substrate_tips_reach_the_author_whole() {
 			MINER_FEE_SHARE * fee + tip,
 			"the tip reaches the author whole while the fee splits",
 		);
+		assert_eq!(
+			Balances::free_balance(ValidatorPotAccount::get()),
+			fee - MINER_FEE_SHARE * fee,
+			"the fee remainder funds the validator pot without the tip",
+		);
+		assert_eq!(Balances::total_issuance(), issuance_before, "no part of the fee burns");
 	});
 }
 
 #[test]
-fn substrate_fees_reach_the_treasury_without_author_digest() {
+fn substrate_fees_reach_the_validator_pot_without_author_digest() {
 	new_test_ext().execute_with(|| {
 		let payer = Sr25519Keyring::Alice.to_account_id();
 		Balances::set_balance(&payer, CALLER_FUNDS);
@@ -143,16 +150,16 @@ fn substrate_fees_reach_the_treasury_without_author_digest() {
 		DealWithFees::on_nonzero_unbalanced(fee_credit(&payer, fee));
 
 		assert_eq!(
-			Balances::free_balance(TreasuryAccount::get()),
+			Balances::free_balance(ValidatorPotAccount::get()),
 			fee,
-			"an authorless fee credit funds the treasury in full",
+			"an authorless fee credit funds the validator pot in full",
 		);
 		assert_eq!(Balances::total_issuance(), issuance_before, "no part of the fee burns");
 	});
 }
 
 #[test]
-fn substrate_tips_reach_the_treasury_without_author_digest() {
+fn substrate_tips_reach_the_validator_pot_without_author_digest() {
 	new_test_ext().execute_with(|| {
 		let payer = Sr25519Keyring::Alice.to_account_id();
 		Balances::set_balance(&payer, CALLER_FUNDS);
@@ -165,9 +172,9 @@ fn substrate_tips_reach_the_treasury_without_author_digest() {
 		);
 
 		assert_eq!(
-			Balances::free_balance(TreasuryAccount::get()),
+			Balances::free_balance(ValidatorPotAccount::get()),
 			fee + tip,
-			"fee and tip both fund the treasury when the block has no author",
+			"fee and tip both fund the validator pot when the block has no author",
 		);
 		assert_eq!(Balances::total_issuance(), issuance_before, "no part of the fee burns");
 	});

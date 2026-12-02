@@ -3,7 +3,10 @@ use crate::{
     LastOfflineKick, LockInfo, OfflineSessionCount, OfflineThisSession, EquivocationThisSession,
     RejoinCooldown, StakeExemptAccounts, ValidatorLocks, ValidatorStatus,
 };
-use frame_support::{assert_noop, assert_ok, traits::Get};
+use frame_support::{
+    assert_noop, assert_ok,
+    traits::{Currency, Get, LockableCurrency, WithdrawReasons},
+};
 use sp_runtime::{
     traits::{Dispatchable, Hash},
     BuildStorage, DispatchError, TokenError,
@@ -1955,6 +1958,196 @@ fn equivocation_during_exit_revokes_stake_exemption() {
         assert_eq!(ValidatorLocks::<Test>::get(EXEMPT).unwrap().status, ValidatorStatus::Kicked);
         assert!(!StakeExemptAccounts::<Test>::contains_key(EXEMPT));
         System::assert_has_event(Event::StakeExemptSet { who: EXEMPT, exempt: false }.into());
+    });
+}
+
+// endregion
+
+// Session reward distribution
+
+#[test]
+fn end_session_splits_pot_equally_and_retains_existential_deposit_and_dust() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let ed: Balance = <Balances as Currency<AccountId>>::minimum_balance();
+
+    new_test_ext(vec![(ALICE, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        new_session(1);
+
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&REWARD_POT, ed + 101);
+        System::reset_events();
+
+        end_session(1);
+
+        assert_eq!(Balances::free_balance(ALICE), lock_amount + 50);
+        assert_eq!(Balances::free_balance(EXEMPT), 50);
+        assert_eq!(Balances::free_balance(REWARD_POT), ed + 1);
+
+        let transfers: Vec<(AccountId, AccountId, Balance)> = System::events()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                RuntimeEvent::Balances(pallet_balances::Event::Transfer { from, to, amount }) => {
+                    Some((from, to, amount))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            transfers,
+            vec![(REWARD_POT, ALICE, 50), (REWARD_POT, EXEMPT, 50)],
+        );
+    });
+}
+
+#[test]
+fn end_session_excludes_offline_and_equivocating_validators_from_payout() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let ed: Balance = <Balances as Currency<AccountId>>::minimum_balance();
+
+    new_test_ext(vec![
+        (ALICE, lock_amount),
+        (BOB, lock_amount),
+        (CHARLIE, lock_amount),
+    ])
+    .execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(CHARLIE)));
+        new_session(1);
+
+        Validator::note_offline(&BOB);
+        Validator::note_equivocation(&CHARLIE);
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&REWARD_POT, ed + 90);
+
+        end_session(1);
+
+        assert_eq!(Balances::free_balance(ALICE), lock_amount + 90);
+        assert_eq!(Balances::free_balance(BOB), lock_amount);
+        assert_eq!(Balances::free_balance(CHARLIE), lock_amount);
+        assert_eq!(Balances::free_balance(REWARD_POT), ed);
+    });
+}
+
+#[test]
+fn end_session_excludes_queued_exiting_and_relocked_departing_validators() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let ed: Balance = <Balances as Currency<AccountId>>::minimum_balance();
+
+    new_test_ext(vec![
+        (ALICE, lock_amount),
+        (BOB, lock_amount),
+        (CHARLIE, lock_amount),
+    ])
+    .execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(CHARLIE)));
+
+        let mut queued = Vec::new();
+        rotate_session(0, &mut queued);
+        rotate_session(1, &mut queued);
+        assert_eq!(SittingValidators::get(), vec![ALICE, BOB, CHARLIE]);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(BOB)));
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(CHARLIE)));
+        rotate_session(2, &mut queued);
+        assert_eq!(SittingValidators::get(), vec![ALICE, BOB, CHARLIE]);
+        assert_eq!(DesiredValidators::<Test>::get().to_vec(), vec![ALICE]);
+
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&REWARD_POT, ed + 60);
+        end_session(3);
+
+        assert_eq!(Balances::free_balance(ALICE), lock_amount + 60);
+        assert_eq!(Balances::free_balance(BOB), lock_amount);
+        assert_eq!(Balances::free_balance(CHARLIE), lock_amount);
+        assert_eq!(Balances::free_balance(EXEMPT), 0);
+        assert_eq!(Balances::free_balance(REWARD_POT), ed);
+    });
+}
+
+#[test]
+fn end_session_rolls_pot_over_when_no_sitting_validator_is_eligible() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let ed: Balance = <Balances as Currency<AccountId>>::minimum_balance();
+
+    new_test_ext(vec![(ALICE, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        new_session(1);
+
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&REWARD_POT, ed + 40);
+        Validator::note_offline(&ALICE);
+        end_session(1);
+
+        assert_eq!(Balances::free_balance(ALICE), lock_amount);
+        assert_eq!(Balances::free_balance(REWARD_POT), ed + 40);
+
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&REWARD_POT, ed + 70);
+        end_session(2);
+
+        assert_eq!(Balances::free_balance(ALICE), lock_amount + 70);
+        assert_eq!(Balances::free_balance(REWARD_POT), ed);
+    });
+}
+
+#[test]
+fn end_session_skips_transfer_when_share_is_zero() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let ed: Balance = <Balances as Currency<AccountId>>::minimum_balance();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&REWARD_POT, ed + 1);
+        System::reset_events();
+
+        end_session(1);
+
+        assert_eq!(Balances::free_balance(REWARD_POT), ed + 1);
+        assert_eq!(Balances::free_balance(ALICE), lock_amount);
+        assert_eq!(Balances::free_balance(BOB), lock_amount);
+        let any_transfer = System::events().into_iter().any(|record| {
+            matches!(
+                record.event,
+                RuntimeEvent::Balances(pallet_balances::Event::Transfer { .. })
+            )
+        });
+        assert!(!any_transfer);
+    });
+}
+
+#[test]
+fn end_session_ignores_frozen_balance_on_reward_pot() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+
+    new_test_ext(vec![(ALICE, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        new_session(1);
+
+        // At exact frozen ceiling 1,000 reducible balance is 0, so nothing transfers.
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&REWARD_POT, 1_000);
+        <Balances as LockableCurrency<AccountId>>::set_lock(
+            *b"vesting ",
+            &REWARD_POT,
+            1_000,
+            WithdrawReasons::all(),
+        );
+        end_session(1);
+        assert_eq!(Balances::free_balance(ALICE), lock_amount);
+        assert_eq!(Balances::free_balance(REWARD_POT), 1_000);
+
+        // One plank above the frozen ceiling pays out that single plank.
+        let _ = <Balances as Currency<AccountId>>::make_free_balance_be(&REWARD_POT, 1_001);
+        end_session(2);
+        assert_eq!(Balances::free_balance(ALICE), lock_amount + 1);
+        assert_eq!(Balances::free_balance(REWARD_POT), 1_000);
     });
 }
 

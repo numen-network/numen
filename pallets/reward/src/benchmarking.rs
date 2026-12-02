@@ -5,7 +5,7 @@
 use super::*;
 use codec::Encode;
 use frame_benchmarking::v2::*;
-use frame_support::traits::{Currency, Hooks};
+use frame_support::traits::{Currency, Get, Hooks};
 use frame_system::pallet_prelude::BlockNumberFor;
 use sp_consensus_pow::POW_ENGINE_ID;
 use sp_runtime::{traits::Zero, DigestItem};
@@ -37,6 +37,7 @@ mod benchmarks {
         }
 
         assert!(!T::Currency::free_balance(&author).is_zero());
+        assert!(!T::Currency::free_balance(&T::ValidatorPot::get()).is_zero());
         Ok(())
     }
 

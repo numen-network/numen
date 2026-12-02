@@ -1,7 +1,7 @@
 use crate as pallet_reward;
 use codec::{Decode, Encode};
 use frame_support::{
-    derive_impl,
+    derive_impl, parameter_types,
     traits::{ConstU128, ConstU64, FindAuthor, Hooks},
 };
 use sp_consensus_pow::POW_ENGINE_ID;
@@ -70,9 +70,14 @@ impl FindAuthor<AccountId32> for PowFindAuthor {
     }
 }
 
+parameter_types! {
+    pub ValidatorPot: AccountId32 = AccountId32::new([0xee; 32]);
+}
+
 impl pallet_reward::Config for Test {
     type Currency = Balances;
     type FindAuthor = PowFindAuthor;
+    type ValidatorPot = ValidatorPot;
     type InitialReward = ConstU128<1024>;
     type HalvingInterval = ConstU64<10>;
     type WeightInfo = ();

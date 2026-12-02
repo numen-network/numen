@@ -30,7 +30,7 @@ const MAIN_INITIAL_DIFFICULTY: u32 = 1_000_000;
 const DEV_ACCOUNT_BALANCE: u128 = 1_000_000 * UNIT;
 
 const TEST_EVM_CHAIN_ID: u64 = 320261;
-const MAIN_EVM_CHAIN_ID: u64 = 32026;
+pub const MAIN_EVM_CHAIN_ID: u64 = 32026;
 
 /// Alith, Baltathar, Charleth, Dorothy, Ethan and Faith, the dev keys EVM
 /// tooling ships with.
