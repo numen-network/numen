@@ -199,7 +199,15 @@ pub mod pallet {
 
     /// Accounts reported for GRANDPA equivocation during the current session. Cleared when the next session boundary is processed.
     #[pallet::storage]
-	pub type EquivocationThisSession<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
+    pub type EquivocationThisSession<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
+
+    /// Digests of verified GRANDPA equivocation reports already processed.
+    #[pallet::storage]
+    pub type ReportedEquivocations<T: Config> = StorageMap<_, Identity, T::Hash, (), OptionQuery>;
+
+    /// Session indices already punished per account for GRANDPA equivocation.
+    #[pallet::storage]
+    pub type EquivocatedSessions<T: Config> = StorageMap<_, Blake2_128Concat, (u32, T::AccountId), (), OptionQuery>;
 
     /// Genesis configuration for `pallet-validator`.
     ///
@@ -487,6 +495,11 @@ pub mod pallet {
         pub fn request_exit(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
 
+            ensure!(
+                !EquivocationThisSession::<T>::contains_key(&who),
+                Error::<T>::InvalidStatus
+            );
+
             ValidatorLocks::<T>::try_mutate(&who, |maybe_info| -> DispatchResult {
                 let info = maybe_info.as_mut().ok_or(Error::<T>::NotValidator)?;
                 ensure!(
@@ -497,11 +510,7 @@ pub mod pallet {
                 Ok(())
             })?;
 
-            PendingValidators::<T>::mutate(|queue| {
-                if let Some(pos) = queue.iter().position(|a| a == &who) {
-                    queue.remove(pos);
-                }
-            });
+            Self::remove_from_pending(&who);
 
             Self::deposit_event(Event::ValidatorExitRequested { who });
             Ok(())
@@ -563,53 +572,100 @@ impl<T: Config> Pallet<T> {
         );
     }
 
-    /// Record `who` for a GRANDPA equivocation kick at the next session
-    /// boundary.
+    fn remove_from_pending(who: &T::AccountId) {
+        PendingValidators::<T>::mutate(|queue| {
+            if let Some(pos) = queue.iter().position(|a| a == who) {
+                queue.remove(pos);
+            }
+        });
+    }
+
+    /// Whether the GRANDPA equivocation identified by `report_id` was already recorded.
+    pub fn is_known_equivocation(report_id: &T::Hash) -> bool {
+        ReportedEquivocations::<T>::contains_key(report_id)
+    }
+
+    /// Record a verified GRANDPA equivocation for `(session_index, who)`.
     ///
-    /// Mirrors the offline path: rather than mutating validator state in the
-    /// middle of a session — which would flip the status to `Kicked` while the
-    /// account is still a member of the active set until the boundary — this
-    /// only flags the account. The actual kick (status transition, rejoin
-    /// cooldown, removal from the pending queue and active set) is applied
-    /// atomically in `new_session` via `process_equivocations`.
-    ///
-    /// Idempotent: non-validators, accounts not in [`ValidatorStatus::Active`],
-    /// and repeated reports within the same session are silently ignored. An
-    /// `EquivocationReported` event is emitted immediately for observability.
-    pub fn note_equivocation(who: &T::AccountId) {
-        let is_active = ValidatorLocks::<T>::get(who)
-            .map(|info| info.status == ValidatorStatus::Active)
-            .unwrap_or(false);
-        if !is_active {
-            log::debug!(
-                target: LOG_TARGET,
-                "equivocation report ignored: account is not an active validator",
-            );
-            return;
+    /// Returns `false` when `report_id` was already processed so the caller can
+    /// reject duplicate offence reports. Multiple rounds within the same
+    /// `session_index` punish `who` at most once.
+    pub fn report_equivocation(report_id: T::Hash, session_index: u32, who: &T::AccountId) -> bool {
+        if ReportedEquivocations::<T>::contains_key(report_id) {
+            return false;
         }
+        ReportedEquivocations::<T>::insert(report_id, ());
+        if EquivocatedSessions::<T>::contains_key((session_index, who)) {
+            return true;
+        }
+        EquivocatedSessions::<T>::insert((session_index, who), ());
+        match ValidatorLocks::<T>::get(who).map(|info| info.status) {
+            Some(ValidatorStatus::Active | ValidatorStatus::ExitRequested) => {
+                Self::flag_equivocation_this_session(who);
+            }
+            Some(ValidatorStatus::Kicked) | None => {
+                Self::apply_immediate_equivocation(who);
+            }
+        }
+        true
+    }
+
+    /// Flag `who` for a GRANDPA equivocation kick at the next session boundary,
+    /// or refresh cooldown immediately when `who` already holds a `Kicked` lock.
+    pub fn note_equivocation(who: &T::AccountId) {
+        match ValidatorLocks::<T>::get(who).map(|info| info.status) {
+            Some(ValidatorStatus::Active | ValidatorStatus::ExitRequested) => {
+                Self::flag_equivocation_this_session(who);
+            }
+            Some(ValidatorStatus::Kicked) => {
+                Self::apply_immediate_equivocation(who);
+            }
+            None => {
+                log::debug!(
+                    target: LOG_TARGET,
+                    "equivocation report ignored for unknown account",
+                );
+            }
+        }
+    }
+
+    fn flag_equivocation_this_session(who: &T::AccountId) {
         if EquivocationThisSession::<T>::contains_key(who) {
-            // Already flagged this session; keep repeated reports idempotent.
             return;
         }
         EquivocationThisSession::<T>::insert(who, ());
         Self::deposit_event(Event::EquivocationReported { who: who.clone() });
         log::info!(
             target: LOG_TARGET,
-            "equivocation reported; kick deferred to next session boundary",
+            "equivocation reported, kick deferred to next session boundary",
         );
     }
 
-    /// Apply a kick to `who`: flip the lock status from `Active` to `Kicked`,
-    /// start the rejoin cooldown, and clear any transient offline tracking
-    /// state. The currency lock is left in place so funds unlock at the
-    /// original `expiry_block`; auto-renewal stops because the status left
-    /// `Active`. Emits `ValidatorKicked` with `reason`. Returns whether a kick
-    /// actually happened (an account not in `Active` is left untouched).
+    fn apply_immediate_equivocation(who: &T::AccountId) {
+        Self::remove_from_pending(who);
+        let deadline = frame_system::Pallet::<T>::block_number()
+            .saturating_add(T::RejoinCooldownPeriod::get());
+        RejoinCooldown::<T>::mutate(who, |existing| {
+            *existing = Some(existing.map_or(deadline, |prev| prev.max(deadline)));
+        });
+        Self::deposit_event(Event::EquivocationReported { who: who.clone() });
+    }
+
+    /// Transition `who` to `Kicked`, start the rejoin cooldown, and clear
+    /// transient offline state. Offline kicks apply only to `Active` locks so
+    /// voluntary exits are preserved. Equivocation kicks apply to both `Active`
+    /// and `ExitRequested` locks and also drop queued re-entries.
     fn kick_validator(who: &T::AccountId, reason: KickReason) -> bool {
+        let can_kick = |status| match reason {
+            KickReason::Equivocation => {
+                matches!(status, ValidatorStatus::Active | ValidatorStatus::ExitRequested)
+            }
+            KickReason::Offline => status == ValidatorStatus::Active,
+        };
         let mut kicked = false;
         ValidatorLocks::<T>::mutate(who, |maybe_info| {
             if let Some(info) = maybe_info
-                && info.status == ValidatorStatus::Active
+                && can_kick(info.status)
             {
                 info.status = ValidatorStatus::Kicked;
                 kicked = true;
@@ -617,6 +673,9 @@ impl<T: Config> Pallet<T> {
         });
         if !kicked {
             return false;
+        }
+        if reason == KickReason::Equivocation {
+            Self::remove_from_pending(who);
         }
         let now = frame_system::Pallet::<T>::block_number();
         let cooldown = T::RejoinCooldownPeriod::get();
@@ -718,9 +777,6 @@ impl<T: Config> Pallet<T> {
 /// active set, matching the `pallet-session` convention.
 impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
     fn new_session(_new_index: u32) -> Option<alloc::vec::Vec<T::AccountId>> {
-        Self::process_equivocations();
-        Self::process_offline_counters();
-
         let previous = DesiredValidators::<T>::get();
 
         let is_active = |who: &T::AccountId| {
@@ -807,7 +863,10 @@ impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
         Some(next.into_inner())
     }
 
-    fn end_session(_end_index: u32) {}
+    fn end_session(_end_index: u32) {
+        Self::process_equivocations();
+        Self::process_offline_counters();
+    }
 
     fn start_session(_start_index: u32) {}
 

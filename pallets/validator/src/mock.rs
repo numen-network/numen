@@ -135,9 +135,17 @@ pub fn run_to_block(target: u64) {
     }
 }
 
+pub fn end_session(index: u32) {
+	<crate::Pallet<Test> as pallet_session::historical::SessionManager<AccountId, ()>>::end_session(
+		index,
+	);
+}
+
 pub fn new_session(index: u32) -> Option<alloc::vec::Vec<AccountId>> {
-	let vec = 
-		<crate::Pallet<Test> as pallet_session::historical::SessionManager<AccountId, (),>>
-		::new_session(index);
+	end_session(index.saturating_sub(1));
+	let vec =
+		<crate::Pallet<Test> as pallet_session::historical::SessionManager<AccountId, ()>>::new_session(
+			index,
+		);
 	vec.map(|v| v.into_iter().map(|(account, _)| account).collect())
 }
