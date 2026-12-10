@@ -105,7 +105,7 @@ fn dev_balances() -> Vec<(AccountId, u128)> {
 	.collect()
 }
 
-fn live_balances() -> Vec<(AccountId, u128)> {
+fn mainnet_balances() -> Vec<(AccountId, u128)> {
 	vec![
 		(crate::configs::TreasuryAccount::get(), GENESIS_TREASURY_ISSUANCE),
 
@@ -212,7 +212,7 @@ pub fn integration_config_genesis() -> Value {
 
 pub fn testnet_config_genesis() -> Value {
 	genesis_patch(
-		live_balances(),
+		vec![],
 		Some(PRIME.into()),
 		live_registrars(),
 		testnet_validators(),
@@ -223,7 +223,7 @@ pub fn testnet_config_genesis() -> Value {
 
 pub fn mainnet_config_genesis() -> Value {
 	genesis_patch(
-		live_balances(),
+		mainnet_balances(),
 		Some(PRIME.into()),
 		live_registrars(),
 		live_validators(),
