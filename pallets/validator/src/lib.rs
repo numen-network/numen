@@ -26,20 +26,25 @@ use frame_support::{
 use scale_info::TypeInfo;
 use sp_runtime::traits::{Saturating, Zero};
 
-/// Runtime adapter that lets `pallet-validator` query the session-key registry
-/// without taking a hard dependency on `pallet-session`.
-///
-/// In production runtimes this is implemented over `pallet-session`; tests
-/// use the no-op `()` implementation below.
+/// Runtime adapter that lets `pallet-validator` query `pallet-session`
+/// without taking a hard dependency on it.
 pub trait SessionInterface<AccountId> {
     /// Whether `who` has session keys registered. Required so a candidate
     /// cannot be promoted to the active set without an authoring identity.
     fn has_keys(who: &AccountId) -> bool;
+
+    /// Validators sitting in the current session (`pallet_session::Validators`).
+    /// Read during `end_session` before `pallet-session` overwrites it with `QueuedKeys`.
+    fn validators() -> alloc::vec::Vec<AccountId>;
 }
 
 impl<AccountId> SessionInterface<AccountId> for () {
     fn has_keys(_who: &AccountId) -> bool {
         true
+    }
+
+    fn validators() -> alloc::vec::Vec<AccountId> {
+        alloc::vec::Vec::new()
     }
 }
 
@@ -105,7 +110,7 @@ pub mod pallet {
         /// Currency used for validator stake locking.
         type Currency: LockableCurrency<Self::AccountId, Moment = BlockNumberFor<Self>>;
 
-        /// Adapter that bridges to the runtime's session-key registry.
+        /// Adapter bridging session key lookups and the sitting validator list.
         type SessionInterface: SessionInterface<Self::AccountId>;
 
         /// Session period used for periodic session rotation.
@@ -359,6 +364,7 @@ pub mod pallet {
             for (who, amount) in to_release {
                 T::Currency::remove_lock(T::LockId::get(), &who);
                 ValidatorLocks::<T>::remove(&who);
+                OfflineSessionCount::<T>::remove(&who);
                 Self::deposit_event(Event::LockReleased { who, amount });
             }
 
@@ -712,25 +718,23 @@ impl<T: Config> Pallet<T> {
         }
     }
 
-    /// Update offline counters for the current active set and kick any
-    /// validator that has reached `OfflineThreshold` consecutive offline
-    /// sessions. Called at every session boundary before the active set is
-    /// recomputed.
-    fn process_offline_counters() {
+    /// Update offline counters for validators sitting in the ending session and
+    /// kick any validator reaching `OfflineThreshold`.
+    ///
+    /// Only accounts in both `sitting` and `desired` with an `Active` lock
+    /// participate. Departing accounts and queued entrants keep their prior
+    /// `OfflineSessionCount` untouched.
+    fn process_offline_counters(
+        sitting: &[T::AccountId],
+        desired: &alloc::collections::BTreeSet<&T::AccountId>,
+    ) {
         let threshold = T::OfflineThreshold::get();
-        let active = DesiredValidators::<T>::get();
 
-        for who in active.iter() {
-
-            // Only Active validators participate in the offline accounting.
-            // Anything else (ExitRequested / Kicked / Cooldown / removed) is
-            // already on its way out and must not be overwritten by an offline
-            // kick, which would also clobber the original exit/kick reason.
-            let is_active = ValidatorLocks::<T>::get(who)
-                .map(|info| info.status == ValidatorStatus::Active)
-                .unwrap_or(false);
+        for who in sitting {
+            let is_active = desired.contains(who)
+                && ValidatorLocks::<T>::get(who)
+                    .is_some_and(|info| info.status == ValidatorStatus::Active);
             if !is_active {
-                OfflineSessionCount::<T>::remove(who);
                 continue;
             }
 
@@ -762,7 +766,7 @@ impl<T: Config> Pallet<T> {
             }
         }
 
-        // Drop any leftover entries (offenders that are not in the active set).
+        // Drop leftover entries reported outside the sitting set.
         let _ = OfflineThisSession::<T>::clear(u32::MAX, None);
     }
 }
@@ -791,7 +795,6 @@ impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
                     info.status = ValidatorStatus::ExitRequested;
                 }
             });
-            OfflineSessionCount::<T>::remove(who);
             OfflineThisSession::<T>::remove(who);
             Self::deposit_event(Event::ValidatorExitRequested { who: who.clone() });
         };
@@ -806,7 +809,6 @@ impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
                     info.status = ValidatorStatus::ExitRequested;
                 }
             });
-            OfflineSessionCount::<T>::remove(who);
             OfflineThisSession::<T>::remove(who);
             Self::deposit_event(Event::PendingValidatorDropped { who: who.clone() });
         };
@@ -864,8 +866,11 @@ impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
     }
 
     fn end_session(_end_index: u32) {
+        let sitting = T::SessionInterface::validators();
         Self::process_equivocations();
-        Self::process_offline_counters();
+        let desired_vec = DesiredValidators::<T>::get();
+        let desired: alloc::collections::BTreeSet<&T::AccountId> = desired_vec.iter().collect();
+        Self::process_offline_counters(&sitting, &desired);
     }
 
     fn start_session(_start_index: u32) {}

@@ -777,9 +777,8 @@ fn intermittent_heartbeat_resets_counter() {
         }
         assert_eq!(OfflineSessionCount::<Test>::get(ALICE), offline_threshold - 1);
 
-        // Heartbeat received this session: counter resets.
         new_session(offline_threshold + 1);
-        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), 0);
+        assert!(!OfflineSessionCount::<Test>::contains_key(ALICE));
 
         let lock = ValidatorLocks::<Test>::get(ALICE).expect("lock retained");
         assert_eq!(lock.status, ValidatorStatus::Active);
@@ -815,18 +814,159 @@ fn offline_does_not_overwrite_exit_requested() {
         Validator::note_offline(&ALICE);
         new_session(2);
 
-        // The offline path must not downgrade ExitRequested into Kicked, must
-        // not write a RejoinCooldown, and must clear stale offline counters.
         let lock = ValidatorLocks::<Test>::get(ALICE).expect("lock retained");
         assert_eq!(lock.status, ValidatorStatus::ExitRequested);
         assert!(RejoinCooldown::<Test>::get(ALICE).is_none());
-        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), 0);
-        // No `ValidatorKicked` event should have been emitted for ALICE.
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+        assert!(OfflineThisSession::<Test>::get(ALICE).is_none());
         let kicked = System::events().into_iter().any(|e| matches!(
             e.event,
             RuntimeEvent::Validator(Event::ValidatorKicked { who: ALICE, .. })
         ));
         assert!(!kicked, "ExitRequested validator must not be kicked offline");
+    });
+}
+
+#[test]
+fn offline_count_survives_exit_and_relock_through_queued_session() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let threshold: u32 = <Test as crate::Config>::OfflineThreshold::get();
+    assert!(threshold >= 2, "mock threshold must allow non-zero pre-kick offline count");
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        let mut queued = new_session(1).expect("initial active set");
+        assert_eq!(SittingValidators::get(), vec![ALICE, BOB]);
+
+        for idx in 1..threshold {
+            Validator::note_offline(&ALICE);
+            rotate_session(idx, &mut queued);
+        }
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(ALICE)));
+        let exit_rotation = threshold;
+        rotate_session(exit_rotation, &mut queued);
+        assert_eq!(DesiredValidators::<Test>::get().to_vec(), vec![BOB]);
+        assert_eq!(queued, vec![BOB]);
+        assert_eq!(SittingValidators::get(), vec![ALICE, BOB]);
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+
+        // Relocking during the trailing session must not clear the count.
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        rotate_session(exit_rotation + 1, &mut queued);
+        assert_eq!(DesiredValidators::<Test>::get().to_vec(), vec![BOB, ALICE]);
+        assert_eq!(queued, vec![BOB, ALICE]);
+        assert_eq!(SittingValidators::get(), vec![BOB]);
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+
+        // Waiting in QueuedKeys before sitting must also keep the count intact.
+        rotate_session(exit_rotation + 2, &mut queued);
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+        assert_eq!(SittingValidators::get(), vec![BOB, ALICE]);
+
+        Validator::note_offline(&ALICE);
+        rotate_session(exit_rotation + 3, &mut queued);
+        assert_eq!(ValidatorLocks::<Test>::get(ALICE).unwrap().status, ValidatorStatus::Kicked);
+        assert!(!OfflineSessionCount::<Test>::contains_key(ALICE));
+        System::assert_has_event(
+            Event::ValidatorKicked { who: ALICE, reason: KickReason::Offline }.into(),
+        );
+    });
+}
+
+#[test]
+fn offline_count_survives_dropped_pending_candidate() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let threshold: u32 = <Test as crate::Config>::OfflineThreshold::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        for idx in 2..=threshold {
+            Validator::note_offline(&ALICE);
+            new_session(idx);
+        }
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(ALICE)));
+        new_session(threshold + 1);
+        assert_eq!(DesiredValidators::<Test>::get().to_vec(), vec![BOB]);
+
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        MissingSessionKeys::mutate(|set| {
+            set.insert(ALICE);
+        });
+        new_session(threshold + 2);
+
+        assert_eq!(
+            ValidatorLocks::<Test>::get(ALICE).unwrap().status,
+            ValidatorStatus::ExitRequested,
+        );
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+        System::assert_has_event(Event::PendingValidatorDropped { who: ALICE }.into());
+    });
+}
+
+#[test]
+fn offline_count_survives_active_key_purge() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let threshold: u32 = <Test as crate::Config>::OfflineThreshold::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        let mut queued = new_session(1).expect("initial active set");
+
+        for idx in 1..threshold {
+            Validator::note_offline(&ALICE);
+            rotate_session(idx, &mut queued);
+        }
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+
+        // Purging keys while offline at threshold - 1 must not launder the count;
+        // missing one more heartbeat during that ending session still kicks ALICE.
+        MissingSessionKeys::mutate(|set| {
+            set.insert(ALICE);
+        });
+        Validator::note_offline(&ALICE);
+        rotate_session(threshold, &mut queued);
+        assert_eq!(ValidatorLocks::<Test>::get(ALICE).unwrap().status, ValidatorStatus::Kicked);
+        assert!(!OfflineSessionCount::<Test>::contains_key(ALICE));
+    });
+}
+
+#[test]
+fn lock_expiry_clears_offline_session_count() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let threshold: u32 = <Test as crate::Config>::OfflineThreshold::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        let expiry = ValidatorLocks::<Test>::get(ALICE).unwrap().expiry_block;
+        new_session(1);
+
+        for idx in 2..=threshold {
+            Validator::note_offline(&ALICE);
+            new_session(idx);
+        }
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(ALICE)));
+        new_session(threshold + 1);
+
+        run_to_block(expiry - 1);
+        assert!(ValidatorLocks::<Test>::contains_key(ALICE));
+        assert_eq!(OfflineSessionCount::<Test>::get(ALICE), threshold - 1);
+
+        run_to_block(expiry);
+        assert!(!ValidatorLocks::<Test>::contains_key(ALICE));
+        assert!(!OfflineSessionCount::<Test>::contains_key(ALICE));
+        System::assert_has_event(Event::LockReleased { who: ALICE, amount: lock_amount }.into());
     });
 }
 

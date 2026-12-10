@@ -573,7 +573,7 @@ impl pallet_validator::Config for Runtime {
 	type MaxValidators = ConstU32<1_000>;
 	#[allow(clippy::identity_op)]
 	type RenewInterval = ConstU32<{ 1 * DAYS }>;
-	type OfflineThreshold = ConstU32<1>;
+	type OfflineThreshold = ConstU32<6>;
 	#[allow(clippy::identity_op)]
 	type RejoinCooldownPeriod = ConstU32<{ 1 * DAYS }>;
 	type WeightInfo = pallet_validator::weights::SubstrateWeight<Runtime>;
@@ -608,12 +608,15 @@ impl pallet_validator::Config for Runtime {
 }
 
 /// Adapter wiring `pallet_validator::SessionInterface` to `pallet-session`.
-/// Lets validator verify session keys exist before queuing a candidate.
 pub struct ValidatorSessionAdapter;
 
 impl pallet_validator::SessionInterface<AccountId> for ValidatorSessionAdapter {
 	fn has_keys(who: &AccountId) -> bool {
 		pallet_session::NextKeys::<Runtime>::contains_key(who)
+	}
+
+	fn validators() -> alloc::vec::Vec<AccountId> {
+		pallet_session::Validators::<Runtime>::get()
 	}
 }
 
@@ -661,18 +664,23 @@ impl frame_support::traits::ValidatorSet<AccountId> for ValidatorIdentification 
 	}
 }
 
-/// Identifies only validators with an `Active` lock.
+/// Identifies only sitting validators whose lock is `Active` and who are not
+/// merely waiting in `PendingValidators`.
 ///
-/// A kicked or exiting validator stays in the set until the next rotation.
-/// `pallet-im-online` drops any validator mapped to `None` from its offline
-/// report, so that last session can't report it again.
+/// A kicked or exiting validator stays in `Session::Validators` until the next
+/// rotation, even if it re-queued into `PendingValidators`. Mapping it to
+/// `None` drops it from `pallet-im-online` offline reports during that trailing
+/// session.
 pub struct ActiveValidatorIdentification;
 
 impl sp_runtime::traits::Convert<AccountId, Option<()>> for ActiveValidatorIdentification {
 	fn convert(who: AccountId) -> Option<()> {
-		pallet_validator::ValidatorLocks::<Runtime>::get(&who)
-			.filter(|info| info.status == pallet_validator::ValidatorStatus::Active)
-			.map(|_| ())
+		let is_active = pallet_validator::ValidatorLocks::<Runtime>::get(&who)
+			.is_some_and(|info| info.status == pallet_validator::ValidatorStatus::Active);
+		if !is_active || pallet_validator::PendingValidators::<Runtime>::get().contains(&who) {
+			return None;
+		}
+		Some(())
 	}
 }
 

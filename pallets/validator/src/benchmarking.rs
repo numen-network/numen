@@ -133,6 +133,7 @@ mod benchmarks {
             seed_balance::<T>(&who);
             T::Currency::set_lock(T::LockId::get(), &who, amount, WithdrawReasons::all());
             insert_active_lock::<T>(&who, BlockNumberFor::<T>::zero());
+            OfflineSessionCount::<T>::insert(&who, 1);
         }
 
         #[block]
@@ -141,6 +142,7 @@ mod benchmarks {
         }
 
         assert_eq!(ValidatorLocks::<T>::iter().count(), 0);
+        assert_eq!(OfflineSessionCount::<T>::iter().count(), 0);
         Ok(())
     }
 
