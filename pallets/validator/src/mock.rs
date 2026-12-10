@@ -112,6 +112,7 @@ impl pallet_validator::Config for Test {
 	type OfflineThreshold = ConstU32<2>;
 	type OfflineSlashWindow = ConstU64<100>;
 	type RejoinCooldownPeriod = ConstU64<20>;
+	type RewardPot = ConstU64<REWARD_POT>;
 	type WeightInfo = ();
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = ();
@@ -121,6 +122,7 @@ pub const ALICE: AccountId = 1;
 pub const BOB: AccountId = 2;
 pub const CHARLIE: AccountId = 3;
 pub const EXEMPT: AccountId = 4;
+pub const REWARD_POT: AccountId = 99;
 
 pub fn new_test_ext(balances: Vec<(AccountId, Balance)>) -> sp_io::TestExternalities {
 	MissingSessionKeys::set(alloc::collections::BTreeSet::new());

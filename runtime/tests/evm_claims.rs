@@ -13,7 +13,7 @@ use frame_system::offchain::CreateAuthorizedTransaction;
 use numen_runtime::{
 	configs::{
 		evm::{ClaimFee, EvmChainId},
-		TreasuryAccount,
+		ValidatorPotAccount,
 	},
 	AccountId, Balances, Executive, Revive, Runtime, RuntimeCall, System, TransactionPayment,
 	UncheckedExtrinsic, UNIT,
@@ -76,14 +76,14 @@ fn transfer_at(from: &Account, nonce: u32) -> UncheckedExtrinsic {
 }
 
 /// Nobody signs or pays for the claim up front. Its fee comes out of the
-/// balance it moves and, in a block without an author, goes to the treasury.
+/// balance it moves and, in a block without an author, goes to the validator pot.
 #[test]
 fn a_claim_passes_the_pool_and_pays_its_fee_from_what_it_moves() {
 	dev_ext().execute_with(|| {
 		let address = frontier_user().address();
 		frontier_account(address, 1_234 * UNIT, 7);
 		let issuance = Balances::total_issuance();
-		let treasury = Balances::balance(&TreasuryAccount::get());
+		let pot = Balances::balance(&ValidatorPotAccount::get());
 		let fee = ClaimFee::get();
 		let xt = claim(address);
 
@@ -101,7 +101,7 @@ fn a_claim_passes_the_pool_and_pays_its_fee_from_what_it_moves() {
 		assert_eq!(Revive::evm_balance(&address), U256::from(1_234 * UNIT - fee));
 		assert_eq!(System::account_nonce(&account), 7);
 		assert_eq!(Balances::total_issuance(), issuance + 1, "only the existential deposit is new");
-		assert_eq!(Balances::balance(&TreasuryAccount::get()), treasury + fee);
+		assert_eq!(Balances::balance(&ValidatorPotAccount::get()), pot + fee);
 	});
 }
 

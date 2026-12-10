@@ -137,17 +137,20 @@ impl pallet_balances::Config for Runtime {
 }
 
 parameter_types! {
-	/// Reward for the first halving period, in smallest units.
-	pub const InitialReward: Balance = 16 * super::UNIT;
-	/// Blocks between reward halvings (~4 years at a 10s block time). The
-	/// geometric series caps total mined issuance at `2 * InitialReward *
-	/// HalvingInterval` = 400,000,000 UNIT.
+	/// Gross block reward for the first halving period, in smallest units.
+	pub const InitialReward: Balance = 40 * super::UNIT;
+	/// Blocks between reward halvings, roughly four years at a 10s block time.
+	/// The geometric series caps unburned mined issuance at
+	/// `2 * InitialReward * HalvingInterval` = 1,000,000,000 UNIT.
 	pub const HalvingInterval: BlockNumber = 12_500_000;
+	pub const ValidatorPotPalletId: PalletId = PalletId(*b"py/vlpot");
+	pub ValidatorPotAccount: AccountId = ValidatorPotPalletId::get().into_account_truncating();
 }
 
 impl pallet_reward::Config for Runtime {
 	type Currency = Balances;
 	type FindAuthor = PowFindAuthor;
+	type ValidatorPot = ValidatorPotAccount;
 	type InitialReward = InitialReward;
 	type HalvingInterval = HalvingInterval;
 	type WeightInfo = pallet_reward::weights::SubstrateWeight<Runtime>;
@@ -247,14 +250,14 @@ impl<R: frame_system::Config> MultiplierUpdate for FullnessFeeUpdate<R> {
 	}
 }
 
-/// Share of the fee the block author keeps. The remainder funds the treasury,
-/// so a miner paying itself to fill a block gets back less than it puts in.
+/// Share of the fee the block author keeps. The remainder funds the validator
+/// pot, so a miner paying itself to fill a block gets back less than it puts in.
 pub const MINER_FEE_SHARE: Percent = Percent::from_percent(20);
 
-/// Splits transaction fees between the treasury and the block's PoW miner,
+/// Splits transaction fees between the validator pot and the block's PoW miner,
 /// resolved through [`PowFindAuthor`] via `pallet-authorship`. Tips reach the
-/// miner whole. Blocks without a PoW author digest (never produced by the
-/// canonical chain) pay everything to the treasury.
+/// miner whole. Blocks without a PoW author digest, never produced by the
+/// canonical chain, pay everything to the validator pot.
 pub struct DealWithFees;
 
 impl OnUnbalanced<Credit<AccountId, Balances>> for DealWithFees {
@@ -268,7 +271,7 @@ impl OnUnbalanced<Credit<AccountId, Balances>> for DealWithFees {
 			}
 			None => amount,
 		};
-		let _ = <Balances as Balanced<AccountId>>::resolve(&TreasuryAccount::get(), rest);
+		let _ = <Balances as Balanced<AccountId>>::resolve(&ValidatorPotAccount::get(), rest);
 	}
 
 	fn on_unbalanceds(mut fees_then_tips: impl Iterator<Item = Credit<AccountId, Balances>>) {
@@ -276,7 +279,7 @@ impl OnUnbalanced<Credit<AccountId, Balances>> for DealWithFees {
 		Self::on_unbalanced(fee);
 
 		if let Some(tip) = fees_then_tips.next() {
-			let dest = crate::Authorship::author().unwrap_or_else(TreasuryAccount::get);
+			let dest = crate::Authorship::author().unwrap_or_else(ValidatorPotAccount::get);
 			let _ = <Balances as Balanced<AccountId>>::resolve(&dest, tip);
 		}
 	}
@@ -577,6 +580,7 @@ impl pallet_validator::Config for Runtime {
 	type OfflineSlashWindow = ConstU32<{ 30 * DAYS }>;
 	#[allow(clippy::identity_op)]
 	type RejoinCooldownPeriod = ConstU32<{ 1 * DAYS }>;
+	type RewardPot = ValidatorPotAccount;
 	type WeightInfo = pallet_validator::weights::SubstrateWeight<Runtime>;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = ValidatorBenchmarkHelper;
@@ -604,6 +608,7 @@ impl pallet_validator::Config for Runtime {
 	type OfflineThreshold = ConstU32<1>;
 	type OfflineSlashWindow = ConstU32<{ 30 * DAYS }>;
 	type RejoinCooldownPeriod = ConstU32<{ SessionPeriod::get() + 5 * MINUTES }>;
+	type RewardPot = ValidatorPotAccount;
 	type WeightInfo = pallet_validator::weights::SubstrateWeight<Runtime>;
 	#[cfg(feature = "runtime-benchmarks")]
 	type BenchmarkHelper = ValidatorBenchmarkHelper;

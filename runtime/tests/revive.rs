@@ -2,7 +2,7 @@
 //! existential deposit, an Ethereum transaction passes the pool and lands in a
 //! block, a native transfer reports no more gas than wallets assume, and the
 //! gas price sits at the fee anchor times the gas scale. Ethereum fees split
-//! between the author and the treasury, and a new storage slot holds what an
+//! between the author and the validator pot, and a new storage slot holds what an
 //! SSTORE cost under Frontier. A drained Ethereum signer keeps its nonce, a
 //! reaped account keeps its H160, and every network keeps its own chain id.
 
@@ -22,7 +22,7 @@ use frame_support::{
 use numen_runtime::{
 	configs::{
 		evm::{EvmChainId, GasScale, DEV_CHAIN_ID},
-		TreasuryAccount, FEE_ANCHOR, MINER_FEE_SHARE,
+		ValidatorPotAccount, FEE_ANCHOR, MINER_FEE_SHARE,
 	},
 	genesis_config_presets as presets, AccountId, Balances, Executive, Revive, Runtime,
 	RuntimeCall, RuntimeEvent, System, UncheckedExtrinsic, UNIT,
@@ -161,13 +161,13 @@ fn the_gas_price_at_the_anchor_is_the_anchor_times_the_gas_scale() {
 /// What an Ethereum transaction pays, the fee and the gas rounding left over,
 /// splits like a substrate fee and none of it burns.
 #[test]
-fn eth_fees_split_between_the_author_and_the_treasury() {
+fn eth_fees_split_between_the_author_and_the_validator_pot() {
 	dev_ext().execute_with(|| {
 		let author = Sr25519Keyring::Eve.to_account_id();
 		System::deposit_log(DigestItem::PreRuntime(POW_ENGINE_ID, author.encode()));
 		let alith = Account::default();
 		let alith_before = Balances::free_balance(alith.substrate_account());
-		let treasury_before = Balances::free_balance(TreasuryAccount::get());
+		let pot_before = Balances::free_balance(ValidatorPotAccount::get());
 		let author_before = Balances::free_balance(&author);
 		let issuance = Balances::total_issuance();
 
@@ -191,7 +191,7 @@ fn eth_fees_split_between_the_author_and_the_treasury() {
 		let kept = MINER_FEE_SHARE * fee + MINER_FEE_SHARE * (paid - fee);
 		assert!(fee > 0 && paid >= fee);
 		assert_eq!(Balances::free_balance(&author) - author_before, kept);
-		assert_eq!(Balances::free_balance(TreasuryAccount::get()) - treasury_before, paid - kept);
+		assert_eq!(Balances::free_balance(ValidatorPotAccount::get()) - pot_before, paid - kept);
 		assert_eq!(Balances::total_issuance(), issuance, "no part of the fee burns");
 	});
 }

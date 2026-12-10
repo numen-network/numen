@@ -1,9 +1,15 @@
 // "<m1,m2,...>,<h>"
 
-const { connect, POW_ENGINE_ID, getUri, waitBlockAt, waitFinalizedAt } = require("../../js-scripts/lib");
+const {
+    addressHex,
+    connect,
+    getUri,
+    powAuthorHexFromHeader,
+    waitBlockAt,
+    waitFinalizedAt,
+} = require("../../js-scripts/lib");
 const { Keyring } = require("@polkadot/keyring");
-const { decodeAddress, cryptoWaitReady } = require("@polkadot/util-crypto");
-const { u8aToHex } = require("@polkadot/util");
+const { cryptoWaitReady } = require("@polkadot/util-crypto");
 
 async function connectAll(networkInfo, nodeNames) {
     const apis = {};
@@ -29,7 +35,7 @@ async function assertFinalizedConsistency(apis, height) {
                 reference = hash;
                 referenceFrom = name;
             } else if (hash !== reference) {
-                throw new Error(`height #${h}: ${name}=${hash} != ${referenceFrom}=${reference}`);
+                throw new Error(`height #${h} ${name}=${hash} != ${referenceFrom}=${reference}`);
             }
         }
         console.log("📜", `  #${h} hash = ${reference}`);
@@ -42,8 +48,9 @@ function buildWatch(names, keyring) {
         const kp = keyring.addFromUri(getUri(name));
         watch[name] = {
             address: kp.address,
-            addressHex: u8aToHex(decodeAddress(kp.address)).toLowerCase(),
+            addressHex: addressHex(kp.address),
             blocks: 0,
+            sessionPayout: 0n,
         };
     }
     const byHex = Object.fromEntries(
@@ -52,7 +59,7 @@ function buildWatch(names, keyring) {
     return { watch, byHex };
 }
 
-async function snapshotBalances(alice, watch, height) {
+async function snapshotBalances(alice, watch, rewardPot, height) {
     const hash0 = await alice.rpc.chain.getBlockHash(0);
     const hashN = await alice.rpc.chain.getBlockHash(height);
     const apiAt0 = await alice.at(hash0);
@@ -62,24 +69,32 @@ async function snapshotBalances(alice, watch, height) {
         v.final = (await apiAtN.query.system.account(v.address)).data.free.toBigInt();
         console.log("📜", `  ${name.padEnd(8)} init@#0=${v.init} final@#${height}=${v.final}`);
     }
+    const potInit = (await apiAt0.query.system.account(rewardPot)).data.free.toBigInt();
+    const potFinal = (await apiAtN.query.system.account(rewardPot)).data.free.toBigInt();
+    console.log("📜", `  pot      init@#0=${potInit} final@#${height}=${potFinal}`);
+    return { init: potInit, final: potFinal, paidOut: 0n };
 }
 
-async function countAuthoredBlocks(alice, watch, byHex, height) {
+async function countAuthoredBlocks(alice, watch, byHex, rewardPotHex, potStats, height) {
     let watched = 0;
     let unwatched = 0;
     for (let h = 1; h <= height; h += 1) {
         const hash = await alice.rpc.chain.getBlockHash(h);
         const header = await alice.rpc.chain.getHeader(hash);
-        let authorHex = null;
-        for (const log of header.digest.logs) {
-            if (log.isPreRuntime) {
-                const [engine, data] = log.asPreRuntime;
-                if (engine.toHex() === POW_ENGINE_ID) {
-                    authorHex = u8aToHex(data.slice(0, 32)).toLowerCase();
-                    break;
+        const apiAt = await alice.at(hash);
+        const events = await apiAt.query.system.events();
+        for (const { event } of events) {
+            if (event.section === "balances" && event.method === "Transfer") {
+                const [from, to, amount] = event.data;
+                if (addressHex(from.toString()) === rewardPotHex) {
+                    const payout = amount.toBigInt();
+                    potStats.paidOut += payout;
+                    const recipient = byHex[addressHex(to.toString())];
+                    if (recipient) watch[recipient].sessionPayout += payout;
                 }
             }
         }
+        const authorHex = powAuthorHexFromHeader(header);
         const who = authorHex ? byHex[authorHex] : null;
         if (who) {
             watch[who].blocks += 1;
@@ -91,28 +106,36 @@ async function countAuthoredBlocks(alice, watch, byHex, height) {
         }
     }
 
-    console.log("📜", `  authored #1..#${height}: watched=${watched}, unwatched=${unwatched}`);
+    console.log("📜", `  authored #1..#${height} watched=${watched}, unwatched=${unwatched}`);
 }
 
-function assertRewards(watch, reward) {
+function assertRewards(watch, minerReward, potStats, potReward, height) {
     for (const [name, v] of Object.entries(watch)) {
         const delta = v.final - v.init;
-        const expected = BigInt(v.blocks) * reward;
+        const expected = BigInt(v.blocks) * minerReward + v.sessionPayout;
         const tag = delta === expected ? "ok" : "MISMATCH";
-        console.log("📜", `  ${name.padEnd(8)} blocks=${v.blocks} delta=${delta} expected=${expected}  [${tag}]`);
+        console.log("📜", `  ${name.padEnd(8)} blocks=${v.blocks} session=${v.sessionPayout} delta=${delta} expected=${expected}  [${tag}]`);
         if (delta !== expected) throw new Error(`miner reward reconciliation failed`);
     }
+    if (potStats.paidOut <= 0n) {
+        throw new Error(`expected at least one session payout from validator pot`);
+    }
+    const potDelta = potStats.final - potStats.init;
+    const potExpected = BigInt(height) * potReward - potStats.paidOut;
+    const potTag = potDelta === potExpected ? "ok" : "MISMATCH";
+    console.log("📜", `  pot      paidOut=${potStats.paidOut} delta=${potDelta} expected=${potExpected}  [${potTag}]`);
+    if (potDelta !== potExpected) throw new Error(`validator pot reconciliation failed`);
 }
 
 async function run(_zombie, networkInfo, args) {
     if (!args || args.length < 2) {
-        console.error("📜", `  usage: with "<m1>,<m2>,...,<h>"; got args=${JSON.stringify(args)}`);
+        console.error("📜", `  usage with "<m1>,<m2>,...,<h>", got args=${JSON.stringify(args)}`);
         return 0;
     }
     const height = Number(args[args.length - 1]);
     const names = args.slice(0, args.length - 1).map((s) => String(s).trim()).filter(Boolean);
     if (!Number.isFinite(height) || height < 1 || names.length === 0) {
-        console.error("📜", `  bad args: miners=${JSON.stringify(names)} h=${height}`);
+        console.error("📜", `  bad args miners=${JSON.stringify(names)} h=${height}`);
         return 0;
     }
 
@@ -131,15 +154,20 @@ async function run(_zombie, networkInfo, args) {
         await waitAllFinalized(apis, height);
         await assertFinalizedConsistency(apis, height);
 
-        // Reward halves every HalvingInterval blocks; integration runs stay far
-        // below the first boundary, so every block pays the initial reward.
-        const reward = alice.consts.blockReward.initialReward.toBigInt();
-        console.log("📜", `  reward/block = ${reward}`);
+        // Gross reward halves every HalvingInterval blocks. Integration runs
+        // stay far below the first boundary and split each block half to the
+        // miner and half to the validator pot.
+        const grossReward = alice.consts.blockReward.initialReward.toBigInt();
+        const minerReward = grossReward / 2n;
+        const potReward = grossReward - minerReward;
+        const rewardPot = alice.consts.validator.rewardPot.toString();
+        const rewardPotHex = addressHex(rewardPot);
+        console.log("📜", `  gross/block=${grossReward} miner/block=${minerReward} pot/block=${potReward}`);
 
         const { watch, byHex } = buildWatch(names, keyring);
-        await snapshotBalances(alice, watch, height);
-        await countAuthoredBlocks(alice, watch, byHex, height);
-        assertRewards(watch, reward);
+        const potStats = await snapshotBalances(alice, watch, rewardPot, height);
+        await countAuthoredBlocks(alice, watch, byHex, rewardPotHex, potStats, height);
+        assertRewards(watch, minerReward, potStats, potReward, height);
 
         return 1;
     } catch (e) {
