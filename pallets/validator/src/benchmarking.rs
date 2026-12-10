@@ -107,12 +107,15 @@ mod benchmarks {
         let origin = T::ExemptOrigin::try_successful_origin()
             .map_err(|_| BenchmarkError::Stop("ExemptOrigin has no successful origin"))?;
         let who: T::AccountId = account("exempt", 0, SEED);
+        LastOfflineKick::<T>::insert(&who, BlockNumberFor::<T>::zero());
 
-        // Granting inserts; revoking only clears. Benchmark the costlier side.
+        // Granting inserts while clearing any prior offline strike.
         #[extrinsic_call]
         _(origin as T::RuntimeOrigin, who.clone(), true);
 
         assert!(StakeExemptAccounts::<T>::contains_key(&who));
+        assert!(ExemptGrantedSession::<T>::contains_key(&who));
+        assert!(!LastOfflineKick::<T>::contains_key(&who));
         Ok(())
     }
 

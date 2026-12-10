@@ -64,9 +64,10 @@ parameter_types! {
 	pub static MissingSessionKeys: alloc::collections::BTreeSet<AccountId> =
 		alloc::collections::BTreeSet::new();
 	pub static SittingValidators: alloc::vec::Vec<AccountId> = alloc::vec::Vec::new();
+	pub static CurrentSession: u32 = 0;
 }
 
-/// Mock `SessionInterface` driven by `MissingSessionKeys` and `SittingValidators`.
+/// Mock `SessionInterface` driven by `MissingSessionKeys`, `SittingValidators`, and `CurrentSession`.
 pub struct MockSession;
 impl SessionInterface<AccountId> for MockSession {
 	fn has_keys(who: &AccountId) -> bool {
@@ -75,6 +76,10 @@ impl SessionInterface<AccountId> for MockSession {
 
 	fn validators() -> alloc::vec::Vec<AccountId> {
 		SittingValidators::get()
+	}
+
+	fn current_index() -> u32 {
+		CurrentSession::get()
 	}
 }
 
@@ -105,6 +110,7 @@ impl pallet_validator::Config for Test {
 	type MaxValidators = ConstU32<3>;
 	type RenewInterval = ConstU64<5>;
 	type OfflineThreshold = ConstU32<2>;
+	type OfflineSlashWindow = ConstU64<100>;
 	type RejoinCooldownPeriod = ConstU64<20>;
 	type WeightInfo = ();
 	#[cfg(feature = "runtime-benchmarks")]
@@ -120,6 +126,7 @@ pub fn new_test_ext(balances: Vec<(AccountId, Balance)>) -> sp_io::TestExternali
 	MissingSessionKeys::set(alloc::collections::BTreeSet::new());
 	UnqualifiedIdentities::set(alloc::collections::BTreeSet::new());
 	SittingValidators::set(alloc::vec::Vec::new());
+	CurrentSession::set(0);
 	let mut t = frame_system::GenesisConfig::<Test>::default()
 		.build_storage()
 		.unwrap();
@@ -150,6 +157,7 @@ pub fn end_session(index: u32) {
 
 pub fn new_session(index: u32) -> Option<alloc::vec::Vec<AccountId>> {
 	end_session(index.saturating_sub(1));
+	CurrentSession::set(index);
 	let vec =
 		<crate::Pallet<Test> as pallet_session::historical::SessionManager<AccountId, ()>>::new_session(
 			index,
@@ -171,6 +179,7 @@ pub fn rotate_session(
 	queued: &mut alloc::vec::Vec<AccountId>,
 ) -> Option<alloc::vec::Vec<AccountId>> {
 	end_session(ending_index);
+	CurrentSession::set(ending_index + 1);
 	SittingValidators::set(queued.clone());
 	let next = <crate::Pallet<Test> as pallet_session::historical::SessionManager<
 		AccountId,

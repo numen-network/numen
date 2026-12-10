@@ -1,7 +1,7 @@
 use crate::{
-    mock::*, DesiredValidators, PendingValidators, Error, Event, KickReason, LockInfo, OfflineSessionCount,
-    OfflineThisSession, EquivocationThisSession, RejoinCooldown, StakeExemptAccounts, ValidatorLocks,
-    ValidatorStatus,
+    mock::*, DesiredValidators, ExemptGrantedSession, PendingValidators, Error, Event, KickReason,
+    LastOfflineKick, LockInfo, OfflineSessionCount, OfflineThisSession, EquivocationThisSession,
+    RejoinCooldown, StakeExemptAccounts, ValidatorLocks, ValidatorStatus,
 };
 use frame_support::{assert_noop, assert_ok, traits::Get};
 use sp_runtime::{
@@ -1683,8 +1683,278 @@ fn historical_equivocation_after_lock_expiry_sets_cooldown_and_emits_event() {
 
         assert_eq!(RejoinCooldown::<Test>::get(ALICE), Some(now + cooldown));
         assert_eq!(RejoinCooldown::<Test>::get(EXEMPT), Some(now + cooldown));
+        assert!(!StakeExemptAccounts::<Test>::contains_key(EXEMPT));
         System::assert_has_event(Event::EquivocationReported { who: ALICE }.into());
         System::assert_has_event(Event::EquivocationReported { who: EXEMPT }.into());
+        System::assert_has_event(Event::StakeExemptSet { who: EXEMPT, exempt: false }.into());
+    });
+}
+
+fn kick_offline_at(who: AccountId, session_base: u32, kick_block: u64) -> u32 {
+    let threshold: u32 = <Test as crate::Config>::OfflineThreshold::get();
+    for step in 0..threshold {
+        if step + 1 == threshold {
+            System::set_block_number(kick_block);
+        }
+        Validator::note_offline(&who);
+        new_session(session_base + step);
+    }
+    session_base + threshold
+}
+
+#[test]
+fn equivocation_revokes_stake_exemption_and_clears_offline_marker() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+
+    new_test_ext(vec![(BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        let next = kick_offline_at(EXEMPT, 2, 5);
+        assert_eq!(LastOfflineKick::<Test>::get(EXEMPT), Some(5));
+
+        System::set_block_number(5 + cooldown + 1);
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        new_session(next);
+        System::reset_events();
+
+        Validator::note_equivocation(&EXEMPT);
+        new_session(next + 1);
+
+        assert!(!StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        assert!(!ExemptGrantedSession::<Test>::contains_key(EXEMPT));
+        assert!(LastOfflineKick::<Test>::get(EXEMPT).is_none());
+        System::assert_has_event(Event::StakeExemptSet { who: EXEMPT, exempt: false }.into());
+
+        let now = System::block_number();
+        System::set_block_number(now + cooldown + 1);
+        assert_noop!(
+            Validator::lock(RuntimeOrigin::signed(EXEMPT)),
+            Error::<Test>::InsufficientBalance,
+        );
+    });
+}
+
+#[test]
+fn non_exempt_kick_emits_no_stake_exempt_event() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+        System::reset_events();
+
+        Validator::note_equivocation(&ALICE);
+        let _ = kick_offline_at(BOB, 2, 10);
+
+        let any_exempt_event = System::events().into_iter().any(|e| {
+            matches!(e.event, RuntimeEvent::Validator(Event::StakeExemptSet { .. }))
+        });
+        assert!(!any_exempt_event);
+    });
+}
+
+#[test]
+fn second_offline_kick_at_window_boundary_revokes_exemption() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+    let window: u64 = <Test as crate::Config>::OfflineSlashWindow::get();
+
+    new_test_ext(vec![(BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        let first_kick = 10;
+        let mut session = kick_offline_at(EXEMPT, 2, first_kick);
+        assert!(StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        assert_eq!(LastOfflineKick::<Test>::get(EXEMPT), Some(first_kick));
+
+        System::set_block_number(first_kick + cooldown + 1);
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        new_session(session);
+        session += 1;
+        System::reset_events();
+
+        let boundary = first_kick + window;
+        let _ = kick_offline_at(EXEMPT, session, boundary);
+        assert!(!StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        assert!(LastOfflineKick::<Test>::get(EXEMPT).is_none());
+        System::assert_has_event(Event::StakeExemptSet { who: EXEMPT, exempt: false }.into());
+
+        System::set_block_number(boundary + cooldown + 1);
+        assert_noop!(
+            Validator::lock(RuntimeOrigin::signed(EXEMPT)),
+            Error::<Test>::InsufficientBalance,
+        );
+    });
+}
+
+#[test]
+fn second_offline_kick_past_window_keeps_exemption_and_refreshes_marker() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+    let window: u64 = <Test as crate::Config>::OfflineSlashWindow::get();
+
+    new_test_ext(vec![(BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        let first_kick = 10;
+        let mut session = kick_offline_at(EXEMPT, 2, first_kick);
+        System::set_block_number(first_kick + cooldown + 1);
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        new_session(session);
+        session += 1;
+        System::reset_events();
+
+        let past_boundary = first_kick + window + 1;
+        let _ = kick_offline_at(EXEMPT, session, past_boundary);
+        assert!(StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        assert_eq!(LastOfflineKick::<Test>::get(EXEMPT), Some(past_boundary));
+        let revoked = System::events().into_iter().any(|e| {
+            matches!(
+                e.event,
+                RuntimeEvent::Validator(Event::StakeExemptSet { who: EXEMPT, exempt: false }),
+            )
+        });
+        assert!(!revoked);
+
+        System::set_block_number(past_boundary + cooldown + 1);
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+    });
+}
+
+#[test]
+fn voluntary_exit_and_expiry_preserve_exemption_and_unexpired_kick_marker() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+    let window: u64 = <Test as crate::Config>::OfflineSlashWindow::get();
+
+    new_test_ext(vec![(BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        let first_kick = 5;
+        let mut session = kick_offline_at(EXEMPT, 2, first_kick);
+
+        System::set_block_number(first_kick + cooldown + 1);
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        new_session(session);
+        session += 1;
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(EXEMPT)));
+        new_session(session);
+        session += 1;
+
+        let expiry = ValidatorLocks::<Test>::get(EXEMPT).unwrap().expiry_block;
+        assert!(expiry < first_kick + window);
+        run_to_block(expiry);
+        assert!(!ValidatorLocks::<Test>::contains_key(EXEMPT));
+        assert!(StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        assert_eq!(LastOfflineKick::<Test>::get(EXEMPT), Some(first_kick));
+
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        new_session(session);
+        session += 1;
+        let _ = kick_offline_at(EXEMPT, session, first_kick + window);
+        assert!(!StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        assert!(LastOfflineKick::<Test>::get(EXEMPT).is_none());
+    });
+}
+
+#[test]
+fn set_stake_exempt_clears_last_offline_kick() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+    let window: u64 = <Test as crate::Config>::OfflineSlashWindow::get();
+
+    new_test_ext(vec![(BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        let first_kick = 5;
+        let mut session = kick_offline_at(EXEMPT, 2, first_kick);
+        assert_eq!(LastOfflineKick::<Test>::get(EXEMPT), Some(first_kick));
+
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert!(LastOfflineKick::<Test>::get(EXEMPT).is_none());
+
+        System::set_block_number(first_kick + cooldown + 1);
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        new_session(session);
+        session += 1;
+
+        let second_kick = first_kick + window;
+        let _ = kick_offline_at(EXEMPT, session, second_kick);
+        assert!(StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        assert_eq!(LastOfflineKick::<Test>::get(EXEMPT), Some(second_kick));
+    });
+}
+
+#[test]
+fn historical_equivocation_before_exemption_grant_keeps_new_exemption() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let cooldown: u64 = <Test as crate::Config>::RejoinCooldownPeriod::get();
+
+    new_test_ext(vec![(EXEMPT, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(EXEMPT)));
+        new_session(2);
+
+        // Exemption is newly granted in Session 5 after the Session 1 tenure.
+        CurrentSession::set(5);
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_eq!(ExemptGrantedSession::<Test>::get(EXEMPT), Some(5));
+        System::reset_events();
+
+        let pre_grant_report = sp_runtime::traits::BlakeTwo256::hash(b"session-1-pre-grant");
+        assert!(Validator::report_equivocation(pre_grant_report, 1, &EXEMPT));
+        new_session(6);
+        assert_eq!(ValidatorLocks::<Test>::get(EXEMPT).unwrap().status, ValidatorStatus::Kicked);
+        assert!(StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        assert!(RejoinCooldown::<Test>::contains_key(EXEMPT));
+
+        // An equivocation at or after Session 5 revokes the exemption.
+        let now = System::block_number();
+        System::set_block_number(now + cooldown + 1);
+        let post_grant_report = sp_runtime::traits::BlakeTwo256::hash(b"session-5-post-grant");
+        assert!(Validator::report_equivocation(post_grant_report, 5, &EXEMPT));
+        assert!(!StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        System::assert_has_event(Event::StakeExemptSet { who: EXEMPT, exempt: false }.into());
+    });
+}
+
+#[test]
+fn equivocation_during_exit_revokes_stake_exemption() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+
+    new_test_ext(vec![(BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::set_stake_exempt(RuntimeOrigin::root(), EXEMPT, true));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(EXEMPT)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        new_session(1);
+
+        assert_ok!(Validator::request_exit(RuntimeOrigin::signed(EXEMPT)));
+        Validator::note_equivocation(&EXEMPT);
+        new_session(2);
+
+        assert_eq!(ValidatorLocks::<Test>::get(EXEMPT).unwrap().status, ValidatorStatus::Kicked);
+        assert!(!StakeExemptAccounts::<Test>::contains_key(EXEMPT));
+        System::assert_has_event(Event::StakeExemptSet { who: EXEMPT, exempt: false }.into());
     });
 }
 

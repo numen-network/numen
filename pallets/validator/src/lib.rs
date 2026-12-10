@@ -36,6 +36,9 @@ pub trait SessionInterface<AccountId> {
     /// Validators sitting in the current session (`pallet_session::Validators`).
     /// Read during `end_session` before `pallet-session` overwrites it with `QueuedKeys`.
     fn validators() -> alloc::vec::Vec<AccountId>;
+
+    /// Current session index (`pallet_session::CurrentIndex`).
+    fn current_index() -> u32;
 }
 
 impl<AccountId> SessionInterface<AccountId> for () {
@@ -45,6 +48,10 @@ impl<AccountId> SessionInterface<AccountId> for () {
 
     fn validators() -> alloc::vec::Vec<AccountId> {
         alloc::vec::Vec::new()
+    }
+
+    fn current_index() -> u32 {
+        0
     }
 }
 
@@ -110,7 +117,7 @@ pub mod pallet {
         /// Currency used for validator stake locking.
         type Currency: LockableCurrency<Self::AccountId, Moment = BlockNumberFor<Self>>;
 
-        /// Adapter bridging session key lookups and the sitting validator list.
+        /// Adapter bridging session key lookups, the sitting validator list, and the session index.
         type SessionInterface: SessionInterface<Self::AccountId>;
 
         /// Session period used for periodic session rotation.
@@ -152,6 +159,10 @@ pub mod pallet {
         /// Number of consecutive offline sessions that triggers an offline kick.
         #[pallet::constant]
         type OfflineThreshold: Get<u32>;
+
+        /// Block window within which a second offline kick revokes stake exemption.
+        #[pallet::constant]
+        type OfflineSlashWindow: Get<BlockNumberFor<Self>>;
 
         /// Blocks a kicked validator must wait before staking again.
         #[pallet::constant]
@@ -196,7 +207,15 @@ pub mod pallet {
 
     /// Consecutive offline session count per account.
     #[pallet::storage]
-	pub type OfflineSessionCount<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+    pub type OfflineSessionCount<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
+    /// Block height of the previous offline kick for a stake-exempt validator.
+    #[pallet::storage]
+    pub type LastOfflineKick<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
+
+    /// Session index when stake exemption was most recently granted.
+    #[pallet::storage]
+    pub type ExemptGrantedSession<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, u32, OptionQuery>;
 
     /// Accounts reported as offline during the current session. Cleared when the next session boundary is processed.
     #[pallet::storage]
@@ -537,9 +556,12 @@ pub mod pallet {
             T::ExemptOrigin::ensure_origin(origin)?;
             if exempt {
                 StakeExemptAccounts::<T>::insert(&who, ());
+                ExemptGrantedSession::<T>::insert(&who, T::SessionInterface::current_index());
             } else {
                 StakeExemptAccounts::<T>::remove(&who);
+                ExemptGrantedSession::<T>::remove(&who);
             }
+            LastOfflineKick::<T>::remove(&who);
             Self::deposit_event(Event::StakeExemptSet { who, exempt });
             Ok(())
         }
@@ -613,6 +635,7 @@ impl<T: Config> Pallet<T> {
                 Self::apply_immediate_equivocation(who);
             }
         }
+        Self::revoke_stake_exemption(who, Some(session_index));
         true
     }
 
@@ -622,9 +645,11 @@ impl<T: Config> Pallet<T> {
         match ValidatorLocks::<T>::get(who).map(|info| info.status) {
             Some(ValidatorStatus::Active | ValidatorStatus::ExitRequested) => {
                 Self::flag_equivocation_this_session(who);
+                Self::revoke_stake_exemption(who, Some(T::SessionInterface::current_index()));
             }
             Some(ValidatorStatus::Kicked) => {
                 Self::apply_immediate_equivocation(who);
+                Self::revoke_stake_exemption(who, Some(T::SessionInterface::current_index()));
             }
             None => {
                 log::debug!(
@@ -632,6 +657,22 @@ impl<T: Config> Pallet<T> {
                     "equivocation report ignored for unknown account",
                 );
             }
+        }
+    }
+
+    fn revoke_stake_exemption(who: &T::AccountId, offence_session: Option<u32>) {
+        if let Some(session) = offence_session
+            && session < ExemptGrantedSession::<T>::get(who).unwrap_or(0)
+        {
+            return;
+        }
+        if StakeExemptAccounts::<T>::take(who).is_some() {
+            ExemptGrantedSession::<T>::remove(who);
+            LastOfflineKick::<T>::remove(who);
+            Self::deposit_event(Event::StakeExemptSet {
+                who: who.clone(),
+                exempt: false,
+            });
         }
     }
 
@@ -692,6 +733,16 @@ impl<T: Config> Pallet<T> {
             who: who.clone(),
             reason,
         });
+        if reason == KickReason::Offline && StakeExemptAccounts::<T>::contains_key(who) {
+            let window = T::OfflineSlashWindow::get();
+            let repeat = LastOfflineKick::<T>::get(who)
+                .is_some_and(|prev| now.saturating_sub(prev) <= window);
+            if repeat {
+                Self::revoke_stake_exemption(who, None);
+            } else {
+                LastOfflineKick::<T>::insert(who, now);
+            }
+        }
         true
     }
 
