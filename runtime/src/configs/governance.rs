@@ -21,21 +21,86 @@ use sp_runtime::{str_array as s, FixedI64};
 
 pub use pallet_custom_origins::{
 	BigSpender, IdentityAdminOrigin, MediumSpender, ReferendumCanceller, ReferendumKiller,
-	RuntimeUpgrade, SmallSpender,
+	RuntimeUpgrade, SmallSpender, Submitter,
 };
 
 /// The origin a referendum carries once it dispatches, which is also the key a
 /// track is found by.
 type PalletsOrigin = <RuntimeOrigin as OriginTrait>::PalletsOrigin;
 
+const TRACK_ORIGINS: [(u16, PalletsOrigin, Submitter); 9] = [
+	(0, crate::OriginCaller::system(RawOrigin::Root), Submitter::QualifiedIdentity),
+	(
+		1,
+		crate::OriginCaller::Origins(pallet_custom_origins::Origin::RuntimeUpgrade),
+		Submitter::Prime,
+	),
+	(
+		2,
+		crate::OriginCaller::Origins(pallet_custom_origins::Origin::WishForChange),
+		Submitter::QualifiedIdentity,
+	),
+	(
+		10,
+		crate::OriginCaller::Origins(pallet_custom_origins::Origin::IdentityAdmin),
+		Submitter::QualifiedIdentity,
+	),
+	(
+		20,
+		crate::OriginCaller::Origins(pallet_custom_origins::Origin::ReferendumCanceller),
+		Submitter::QualifiedIdentity,
+	),
+	(
+		21,
+		crate::OriginCaller::Origins(pallet_custom_origins::Origin::ReferendumKiller),
+		Submitter::QualifiedIdentity,
+	),
+	(
+		30,
+		crate::OriginCaller::Origins(pallet_custom_origins::Origin::SmallSpender),
+		Submitter::QualifiedIdentity,
+	),
+	(
+		31,
+		crate::OriginCaller::Origins(pallet_custom_origins::Origin::MediumSpender),
+		Submitter::QualifiedIdentity,
+	),
+	(
+		32,
+		crate::OriginCaller::Origins(pallet_custom_origins::Origin::BigSpender),
+		Submitter::QualifiedIdentity,
+	),
+];
+
 #[frame_support::pallet]
 pub mod pallet_custom_origins {
+	use super::PalletsOrigin;
 	use crate::{Balance, UNIT};
 	use frame_support::pallet_prelude::*;
 
 	pub const SMALL_SPENDER_CAP: Balance = 200_000 * UNIT;
 	pub const MEDIUM_SPENDER_CAP: Balance = 1_000_000 * UNIT;
 	pub const BIG_SPENDER_CAP: Balance = 10_000_000 * UNIT;
+
+	/// Who may submit a referendum on a track.
+	#[derive(
+		PartialEq,
+		Eq,
+		Clone,
+		Copy,
+		MaxEncodedLen,
+		Encode,
+		Decode,
+		DecodeWithMemTracking,
+		TypeInfo,
+		Debug,
+	)]
+	pub enum Submitter {
+		/// Any account backed by a qualified on-chain identity.
+		QualifiedIdentity,
+		/// The active prime account.
+		Prime,
+	}
 
 	#[pallet::config]
 	pub trait Config: frame_system::Config {}
@@ -150,6 +215,14 @@ pub mod pallet_custom_origins {
 				(31, Origin::MediumSpender, MEDIUM_SPENDER_CAP),
 				(32, Origin::BigSpender, BIG_SPENDER_CAP),
 			]
+		}
+
+		/// Dispatched `proposal_origin` and submission gate for every referendum
+		/// track, keyed by track id. `Referenda.Tracks` exposes only timing and
+		/// curve parameters.
+		#[pallet::constant_name(TrackOrigins)]
+		fn track_origins() -> alloc::vec::Vec<(u16, PalletsOrigin, Submitter)> {
+			super::TRACK_ORIGINS.to_vec()
 		}
 
 		#[pallet::constant_name(PreimageBaseDeposit)]
@@ -361,21 +434,11 @@ impl pallet_referenda::TracksInfo<Balance, BlockNumber> for TracksInfo {
 	}
 
 	fn track_for(id: &Self::RuntimeOrigin) -> Result<Self::Id, ()> {
-		use pallet_custom_origins::Origin;
-
-		if let Ok(RawOrigin::Root) = RawOrigin::try_from(id.clone()) {
-			return Ok(0);
-		}
-		match Origin::try_from(id.clone()).map_err(|_| ())? {
-			Origin::RuntimeUpgrade => Ok(1),
-			Origin::WishForChange => Ok(2),
-			Origin::IdentityAdmin => Ok(10),
-			Origin::ReferendumCanceller => Ok(20),
-			Origin::ReferendumKiller => Ok(21),
-			Origin::SmallSpender => Ok(30),
-			Origin::MediumSpender => Ok(31),
-			Origin::BigSpender => Ok(32),
-		}
+		TRACK_ORIGINS
+			.iter()
+			.find(|(_, origin, _)| origin == id)
+			.map(|(track_id, _, _)| *track_id)
+			.ok_or(())
 	}
 }
 
@@ -486,21 +549,27 @@ impl EnsureOriginWithArg<RuntimeOrigin, PalletsOrigin> for EnsureSubmitter {
 	type Success = AccountId;
 
 	fn try_origin(o: RuntimeOrigin, track: &PalletsOrigin) -> Result<Self::Success, RuntimeOrigin> {
-		match pallet_custom_origins::Origin::try_from(track.clone()) {
-			Ok(pallet_custom_origins::Origin::RuntimeUpgrade) => {
-				pallet_prime::EnsurePrime::<Runtime>::try_origin(o)
-			},
-			_ => EnsureQualifiedIdentity::try_origin(o),
+		let submitter = TRACK_ORIGINS
+			.iter()
+			.find(|(_, origin, _)| origin == track)
+			.map(|(_, _, submitter)| *submitter);
+		match submitter {
+			Some(Submitter::Prime) => pallet_prime::EnsurePrime::<Runtime>::try_origin(o),
+			Some(Submitter::QualifiedIdentity) | None => EnsureQualifiedIdentity::try_origin(o),
 		}
 	}
 
 	#[cfg(feature = "runtime-benchmarks")]
 	fn try_successful_origin(track: &PalletsOrigin) -> Result<RuntimeOrigin, ()> {
-		match pallet_custom_origins::Origin::try_from(track.clone()) {
-			Ok(pallet_custom_origins::Origin::RuntimeUpgrade) => {
-				pallet_prime::EnsurePrime::<Runtime>::try_successful_origin()
+		let submitter = TRACK_ORIGINS
+			.iter()
+			.find(|(_, origin, _)| origin == track)
+			.map(|(_, _, submitter)| *submitter);
+		match submitter {
+			Some(Submitter::Prime) => pallet_prime::EnsurePrime::<Runtime>::try_successful_origin(),
+			Some(Submitter::QualifiedIdentity) | None => {
+				EnsureQualifiedIdentity::try_successful_origin()
 			},
-			_ => EnsureQualifiedIdentity::try_successful_origin(),
 		}
 	}
 }
