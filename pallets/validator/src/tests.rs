@@ -1334,4 +1334,55 @@ fn genesis_validators_are_seeded_exempt() {
     });
 }
 
+#[test]
+fn active_validator_purging_keys_exits_at_session_boundary() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+    let renew_interval: u64 = <Test as crate::Config>::RenewInterval::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        assert_eq!(new_session(1), Some(vec![ALICE, BOB]));
+        let initial_expiry = ValidatorLocks::<Test>::get(ALICE).unwrap().expiry_block;
+
+        MissingSessionKeys::mutate(|set| {
+            set.insert(ALICE);
+        });
+        System::reset_events();
+
+        assert_eq!(new_session(2), Some(vec![BOB]));
+        assert_eq!(DesiredValidators::<Test>::get().to_vec(), vec![BOB]);
+        let lock = ValidatorLocks::<Test>::get(ALICE).expect("lock stays until expiry");
+        assert_eq!(lock.status, ValidatorStatus::ExitRequested);
+        System::assert_has_event(Event::ValidatorExitRequested { who: ALICE }.into());
+
+        run_to_block(1 + renew_interval);
+        assert_eq!(ValidatorLocks::<Test>::get(ALICE).unwrap().expiry_block, initial_expiry);
+        MissingSessionKeys::mutate(|set| set.clear());
+    });
+}
+
+#[test]
+fn validator_dropped_after_purging_keys_rejoins_once_keys_restored() {
+    let lock_amount: Balance = <Test as crate::Config>::LockAmount::get();
+
+    new_test_ext(vec![(ALICE, lock_amount), (BOB, lock_amount)]).execute_with(|| {
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB)));
+        assert_eq!(new_session(1), Some(vec![ALICE, BOB]));
+
+        MissingSessionKeys::mutate(|set| {
+            set.insert(ALICE);
+        });
+        assert_eq!(new_session(2), Some(vec![BOB]));
+
+        MissingSessionKeys::mutate(|set| {
+            set.remove(&ALICE);
+        });
+        assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE)));
+        assert_eq!(new_session(3), Some(vec![BOB, ALICE]));
+        assert_eq!(DesiredValidators::<Test>::get().to_vec(), vec![BOB, ALICE]);
+    });
+}
+
 // endregion

@@ -710,10 +710,9 @@ impl<T: Config> Pallet<T> {
 
 /// Drives `pallet-session` from the validator lifecycle storage.
 ///
-/// At every new session, the active set is recomputed as:
-/// * keep current `DesiredValidators` whose [`ValidatorLocks`] entry is still in
-///   [`ValidatorStatus::Active`] (drops exited, kicked, or removed accounts);
-/// * drain [`PendingValidators`] and append new entrants whose lock is `Active`.
+/// At every new session, the active set is recomputed from current
+/// `DesiredValidators` that remain `Active` with registered session keys, plus
+/// `PendingValidators` that remain `Active` with registered session keys.
 ///
 /// Returns `Some(_)` only when the resulting set differs from the previous
 /// active set, matching the `pallet-session` convention.
@@ -729,7 +728,18 @@ impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
                 .map(|info| info.status == ValidatorStatus::Active)
                 .unwrap_or(false)
         };
-        
+
+        let exit_missing_keys = |who: &T::AccountId| {
+            ValidatorLocks::<T>::mutate(who, |maybe_info| {
+                if let Some(info) = maybe_info {
+                    info.status = ValidatorStatus::ExitRequested;
+                }
+            });
+            OfflineSessionCount::<T>::remove(who);
+            OfflineThisSession::<T>::remove(who);
+            Self::deposit_event(Event::ValidatorExitRequested { who: who.clone() });
+        };
+
         // A dropped candidate keeps its stake until `expiry_block`, like every
         // other way out of the set. Only the status has to leave `Active`,
         // otherwise auto-renewal would keep extending a lock that no longer
@@ -747,10 +757,15 @@ impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
 
         let mut next: BoundedVec<T::AccountId, T::MaxValidators> = BoundedVec::default();
         for who in previous.iter() {
-            if is_active(who) {
-                // Bound is identical to `previous`'s, so this push cannot exceed it.
-                let _ = next.try_push(who.clone());
+            if !is_active(who) {
+                continue;
             }
+            if !T::SessionInterface::has_keys(who) {
+                exit_missing_keys(who);
+                continue;
+            }
+            // Bound is identical to `previous`'s, so this push cannot exceed it.
+            let _ = next.try_push(who.clone());
         }
 
         let pending = PendingValidators::<T>::take();
