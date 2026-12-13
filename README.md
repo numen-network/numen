@@ -61,8 +61,8 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-ExecStart=/opt/numen/numen \
-    --chain /opt/numen/mainnet-raw.json \
+ExecStart=/numen/numen \
+    --chain /numen/mainnet-raw.json \
     --in-peers 100 \
     --out-peers 25 \
     --in-peers-light 50
@@ -155,7 +155,7 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-ExecStart=/opt/numen/eth-rpc \
+ExecStart=/numen/eth-rpc \
     --node-rpc-url ws://127.0.0.1:9944 \
     --rpc-port 8545 \
     --eth-pruning archive \
@@ -178,8 +178,8 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-ExecStart=/opt/numen/numen \
-    --chain /opt/numen/mainnet-raw.json \
+ExecStart=/numen/numen \
+    --chain /numen/mainnet-raw.json \
     --state-pruning archive \
     --eth-rpc http://127.0.0.1:8545 \
     --in-peers 100 \
