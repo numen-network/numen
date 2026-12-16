@@ -1,5 +1,5 @@
-//! Runtime upgrade migration burning unallocated mainnet genesis treasury
-//! supply and scheduling the quarter-reward burn window on `pallet-reward`.
+//! Runtime upgrade migration burning unallocated genesis treasury supply and
+//! scheduling the quarter-reward burn window on `pallet-reward`.
 
 use frame_support::{
 	__private::log,
@@ -14,16 +14,13 @@ use frame_support::{
 use sp_runtime::traits::Zero;
 
 use crate::{
-	configs::{
-		evm::pallet_evm_chain_id, HalvingInterval, InitialReward, TreasuryAccount,
-	},
-	genesis_config_presets::MAIN_EVM_CHAIN_ID,
+	configs::{HalvingInterval, InitialReward, TreasuryAccount},
 	AccountId, Balance, Balances, BlockNumber, BlockReward, Runtime, System, Treasury, UNIT,
 };
 
 const LOG_TARGET: &str = "runtime::migration";
 
-/// Unallocated genesis treasury endowment burned on mainnet upgrade.
+/// Unallocated genesis treasury endowment burned on upgrade.
 pub const TREASURY_GENESIS_BURN: Balance = 538_000_000 * UNIT;
 
 /// Non-burned genesis supply retained across airdrop and disbursed treasury spends.
@@ -74,30 +71,20 @@ pub struct InnerBurnGenesisTreasury;
 impl UncheckedOnRuntimeUpgrade for InnerBurnGenesisTreasury {
 	fn on_runtime_upgrade() -> Weight {
 		let db = <Runtime as frame_system::Config>::DbWeight::get();
-		let chain_id = pallet_evm_chain_id::ChainId::<Runtime>::get();
-		if chain_id != MAIN_EVM_CHAIN_ID {
-			log::info!(
-				target: LOG_TARGET,
-				"skipping mainnet genesis treasury burn on chain {}",
-				chain_id,
-			);
-			return db.reads(1);
-		}
-
 		if !pallet_reward::BurnUntil::<Runtime>::get().is_zero() {
 			log::info!(target: LOG_TARGET, "BurnUntil already set, skipping treasury burn");
-			return db.reads(2);
+			return db.reads(1);
 		}
 
 		let parent_height = System::block_number();
 		if parent_height >= HalvingInterval::get() {
-			frame_support::defensive!("mainnet upgrade height reached first halving interval");
+			frame_support::defensive!("upgrade height reached first halving interval");
 			log::error!(
 				target: LOG_TARGET,
 				"skipping genesis treasury burn at height {} past first halving",
 				parent_height,
 			);
-			return db.reads(3);
+			return db.reads(2);
 		}
 
 		let treasury = TreasuryAccount::get();
@@ -109,10 +96,10 @@ impl UncheckedOnRuntimeUpgrade for InnerBurnGenesisTreasury {
 		if reducible < TREASURY_GENESIS_BURN {
 			log::error!(
 				target: LOG_TARGET,
-				"mainnet treasury reducible balance {} below 538M burn floor",
+				"treasury reducible balance {} below 538M burn floor",
 				reducible,
 			);
-			return db.reads(4);
+			return db.reads(3);
 		}
 
 		if <Balances as Mutate<AccountId>>::burn_from(
@@ -125,8 +112,8 @@ impl UncheckedOnRuntimeUpgrade for InnerBurnGenesisTreasury {
 		.defensive()
 		.is_err()
 		{
-			log::error!(target: LOG_TARGET, "failed to burn 538M NUMN from mainnet treasury");
-			return db.reads(4);
+			log::error!(target: LOG_TARGET, "failed to burn 538M NUMN from treasury");
+			return db.reads(3);
 		}
 
 		// Executive runs custom migrations before Treasury::on_initialize, so
@@ -147,12 +134,11 @@ impl UncheckedOnRuntimeUpgrade for InnerBurnGenesisTreasury {
 			parent_height,
 			burn_until,
 		);
-		db.reads_writes(7, 5)
+		db.reads_writes(6, 5)
 	}
 
 	#[cfg(feature = "try-runtime")]
 	fn pre_upgrade() -> Result<alloc::vec::Vec<u8>, sp_runtime::TryRuntimeError> {
-		let chain_id = pallet_evm_chain_id::ChainId::<Runtime>::get();
 		let prior_burn_until = pallet_reward::BurnUntil::<Runtime>::get();
 		let treasury = TreasuryAccount::get();
 		let reducible = <Balances as Inspect<AccountId>>::reducible_balance(
@@ -162,24 +148,20 @@ impl UncheckedOnRuntimeUpgrade for InnerBurnGenesisTreasury {
 		);
 		let parent = System::block_number();
 
-		if chain_id == MAIN_EVM_CHAIN_ID {
-			frame_support::ensure!(
-				prior_burn_until.is_zero(),
-				"mainnet BurnUntil must be zero before v0 to v1 migration"
-			);
-			frame_support::ensure!(
-				parent < HalvingInterval::get(),
-				"mainnet upgrade height must precede first halving interval"
-			);
-			frame_support::ensure!(
-				reducible >= TREASURY_GENESIS_BURN,
-				"mainnet treasury reducible balance fell below 538M NUMN"
-			);
-		}
+		frame_support::ensure!(
+			prior_burn_until.is_zero(),
+			"BurnUntil must be zero before v0 to v1 migration"
+		);
+		frame_support::ensure!(
+			parent < HalvingInterval::get(),
+			"upgrade height must precede first halving interval"
+		);
+		frame_support::ensure!(
+			reducible >= TREASURY_GENESIS_BURN,
+			"treasury reducible balance fell below 538M NUMN"
+		);
 
 		let state = PreUpgradeState {
-			chain_id,
-			prior_burn_until,
 			free: Balances::free_balance(&treasury),
 			issuance: Balances::total_issuance(),
 			parent,
@@ -193,39 +175,22 @@ impl UncheckedOnRuntimeUpgrade for InnerBurnGenesisTreasury {
 			.map_err(|_| "pre_upgrade state failed to decode")?;
 
 		let treasury = TreasuryAccount::get();
-		if pre.chain_id == MAIN_EVM_CHAIN_ID {
-			frame_support::ensure!(
-				Some(Balances::free_balance(&treasury))
-					== pre.free.checked_sub(TREASURY_GENESIS_BURN),
-				"treasury free balance did not drop by 538M NUMN"
-			);
-			frame_support::ensure!(
-				Some(Balances::total_issuance())
-					== pre.issuance.checked_sub(TREASURY_GENESIS_BURN),
-				"total issuance did not drop by 538M NUMN"
-			);
-			frame_support::ensure!(
-				pallet_treasury::Deactivated::<Runtime>::get() == Treasury::pot(),
-				"treasury Deactivated out of sync with pot"
-			);
-			frame_support::ensure!(
-				pallet_reward::BurnUntil::<Runtime>::get() == burn_until_for_parent(pre.parent),
-				"BurnUntil does not match parent block height"
-			);
-		} else {
-			frame_support::ensure!(
-				Balances::free_balance(&treasury) == pre.free,
-				"non-mainnet migration altered treasury balance"
-			);
-			frame_support::ensure!(
-				Balances::total_issuance() == pre.issuance,
-				"non-mainnet migration altered total issuance"
-			);
-			frame_support::ensure!(
-				pallet_reward::BurnUntil::<Runtime>::get() == pre.prior_burn_until,
-				"non-mainnet migration altered BurnUntil"
-			);
-		}
+		frame_support::ensure!(
+			Some(Balances::free_balance(&treasury)) == pre.free.checked_sub(TREASURY_GENESIS_BURN),
+			"treasury free balance did not drop by 538M NUMN"
+		);
+		frame_support::ensure!(
+			Some(Balances::total_issuance()) == pre.issuance.checked_sub(TREASURY_GENESIS_BURN),
+			"total issuance did not drop by 538M NUMN"
+		);
+		frame_support::ensure!(
+			pallet_treasury::Deactivated::<Runtime>::get() == Treasury::pot(),
+			"treasury Deactivated out of sync with pot"
+		);
+		frame_support::ensure!(
+			pallet_reward::BurnUntil::<Runtime>::get() == burn_until_for_parent(pre.parent),
+			"BurnUntil does not match parent block height"
+		);
 		Ok(())
 	}
 }
@@ -242,8 +207,6 @@ pub type BurnGenesisTreasuryAndSetBurnUntil = VersionedMigration<
 #[cfg(feature = "try-runtime")]
 #[derive(codec::Encode, codec::Decode)]
 struct PreUpgradeState {
-	chain_id: u64,
-	prior_burn_until: BlockNumber,
 	free: Balance,
 	issuance: Balance,
 	parent: BlockNumber,
