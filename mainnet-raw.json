@@ -13,7 +13,11 @@
     "/dns6/node3.numen-network.org/tcp/30333/p2p/12D3KooWS2nZmebXMB5uwawJiUP4581mdYwLShPv4F1USTwNfmGU",
 
     "/dns4/node4.numen-network.org/tcp/30333/p2p/12D3KooWH6R3GumnxhXE6RhmM6TF6yuiDsCX7drZ97zVru6h4udR",
-    "/dns6/node4.numen-network.org/tcp/30333/p2p/12D3KooWH6R3GumnxhXE6RhmM6TF6yuiDsCX7drZ97zVru6h4udR"
+    "/dns6/node4.numen-network.org/tcp/30333/p2p/12D3KooWH6R3GumnxhXE6RhmM6TF6yuiDsCX7drZ97zVru6h4udR",
+
+    "/dns4/node5.numen-network.org/tcp/30333/p2p/12D3KooWNw7d7A1gPeAn9ymkCwFjqkBnWYULZoDzWNGjAojFchGH",
+
+    "/dns4/node6.numen-network.org/tcp/30333/p2p/12D3KooWF6j4frf5QktH7vhmvTr44oSJUbG836Gr3e97c46shBwR"
   ],
   "telemetryEndpoints": null,
   "protocolId": "numen",
