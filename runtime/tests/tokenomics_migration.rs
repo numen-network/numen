@@ -1,5 +1,5 @@
 //! Upgrade migration from the genesis treasury schedule to pure-mined supply.
-//! Burning 538,000,000 NUMN on mainnet preserves non-genesis inflows, keeps
+//! Burning 538,000,000 NUMN on a v0 chain preserves non-genesis inflows, keeps
 //! `pallet_treasury::Deactivated` and `Balances::active_issuance` in sync
 //! before `Treasury::on_initialize`, and sets `BlockReward::BurnUntil` so
 //! lifetime supply never exceeds 1,000,000,000 NUMN.
@@ -17,11 +17,8 @@ use frame_support::{
 	},
 };
 use numen_runtime::{
-	configs::{
-		evm::pallet_evm_chain_id, HalvingInterval, InitialReward, TreasuryAccount,
-		ValidatorPotAccount,
-	},
-	genesis_config_presets::{self as presets, MAIN_EVM_CHAIN_ID},
+	configs::{HalvingInterval, InitialReward, TreasuryAccount, ValidatorPotAccount},
+	genesis_config_presets as presets,
 	migrations::{
 		burn_until_for_parent, BurnGenesisTreasuryAndSetBurnUntil, LEGACY_BLOCK_REWARD, MAX_SUPPLY,
 		RETAINED_GENESIS_SUPPLY, TREASURY_GENESIS_BURN,
@@ -146,13 +143,19 @@ fn upgrade_skips_when_storage_version_already_current() {
 }
 
 #[test]
-fn dev_preset_v0_advances_storage_version_without_burning_treasury() {
+fn dev_preset_v0_burns_genesis_treasury_and_sets_burn_until() {
 	preset_ext(DEV_RUNTIME_PRESET).execute_with(|| {
 		StorageVersion::new(0).put::<BlockReward>();
+		let parent_height: BlockNumber = 1;
+		System::initialize(&parent_height, &System::parent_hash(), &Default::default());
+		let _ = Treasury::on_initialize(parent_height);
+		System::reset_events();
+
 		let treasury = TreasuryAccount::get();
 		let free_before = Balances::free_balance(&treasury);
 		let issuance_before = Balances::total_issuance();
-		assert!(free_before >= TREASURY_GENESIS_BURN);
+		let active_before = <Balances as Inspect<AccountId>>::active_issuance();
+		assert!(free_before >= EXISTENTIAL_DEPOSIT + TREASURY_GENESIS_BURN);
 
 		#[cfg(feature = "try-runtime")]
 		let pre = BurnGenesisTreasuryAndSetBurnUntil::pre_upgrade().expect("pre_upgrade succeeds");
@@ -163,9 +166,18 @@ fn dev_preset_v0_advances_storage_version_without_burning_treasury() {
 		BurnGenesisTreasuryAndSetBurnUntil::post_upgrade(pre).expect("post_upgrade succeeds");
 
 		assert_eq!(BlockReward::on_chain_storage_version(), StorageVersion::new(1));
-		assert_eq!(Balances::free_balance(&treasury), free_before);
-		assert_eq!(Balances::total_issuance(), issuance_before);
-		assert_eq!(pallet_reward::BurnUntil::<Runtime>::get(), 0);
+		assert_eq!(Balances::free_balance(&treasury), free_before - TREASURY_GENESIS_BURN);
+		assert_eq!(Balances::total_issuance(), issuance_before - TREASURY_GENESIS_BURN);
+		assert_eq!(pallet_treasury::Deactivated::<Runtime>::get(), Treasury::pot());
+		assert_eq!(<Balances as Inspect<AccountId>>::active_issuance(), active_before);
+		assert_eq!(
+			pallet_reward::BurnUntil::<Runtime>::get(),
+			burn_until_for_parent(parent_height),
+		);
+		System::assert_has_event(RuntimeEvent::Balances(pallet_balances::Event::Burned {
+			who: treasury,
+			amount: TREASURY_GENESIS_BURN,
+		}));
 	});
 }
 
@@ -256,10 +268,9 @@ fn fresh_chain_skips_upgrade_and_pays_full_block_reward() {
 }
 
 #[test]
-fn mainnet_treasury_one_plank_below_burn_threshold_skips_burn_and_fails_pre_upgrade() {
+fn treasury_one_plank_below_burn_threshold_skips_burn_and_fails_pre_upgrade() {
 	new_test_ext().execute_with(|| {
 		StorageVersion::new(0).put::<BlockReward>();
-		pallet_evm_chain_id::ChainId::<Runtime>::put(MAIN_EVM_CHAIN_ID);
 		let treasury = TreasuryAccount::get();
 		let short = EXISTENTIAL_DEPOSIT + TREASURY_GENESIS_BURN - 1;
 		<Balances as Currency<AccountId>>::make_free_balance_be(&treasury, short);
@@ -274,10 +285,9 @@ fn mainnet_treasury_one_plank_below_burn_threshold_skips_burn_and_fails_pre_upgr
 }
 
 #[test]
-fn mainnet_treasury_at_exact_burn_threshold_triggers_migration() {
+fn treasury_at_exact_burn_threshold_triggers_migration() {
 	new_test_ext().execute_with(|| {
 		StorageVersion::new(0).put::<BlockReward>();
-		pallet_evm_chain_id::ChainId::<Runtime>::put(MAIN_EVM_CHAIN_ID);
 		System::set_block_number(0);
 		let treasury = TreasuryAccount::get();
 		let exact = EXISTENTIAL_DEPOSIT + TREASURY_GENESIS_BURN;
