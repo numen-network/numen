@@ -166,8 +166,9 @@ function powAuthorHexFromHeader(header) {
 // ------------ Session ------------
 
 async function sessionContainsValidator(api, address) {
+    const target = addressHex(address);
     const set = await api.query.session.validators();
-    return set.some((id) => id.toString() === address);
+    return set.some((id) => addressHex(id.toString()) === target);
 }
 
 async function waitForSessionRotations(api, n) {
