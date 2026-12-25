@@ -35,7 +35,7 @@ default_args = [
   args = ["--charlie", "--miner", "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y", "--node-miner"]
 
 # === Standby account: not an initial validator. Mines so the txpool sees its
-# `validator.lock()` extrinsic, then joins the active set after one session
+# `validator.lock(amount)` extrinsic, then joins the active set after one session
 # rotation. Used by the validator-join / validator-exit scenarios. ===
 
 [[relaychain.nodes]]

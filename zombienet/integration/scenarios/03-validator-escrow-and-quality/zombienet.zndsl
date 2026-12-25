@@ -1,0 +1,12 @@
+Description: End-to-end validator escrow bonding, weighted GRANDPA, and rewards.
+Network: ./zombienet-validator-quality.toml
+Creds: /tmp/zn-creds.cfg
+
+miner: is up
+alice: is up
+bob: is up
+charlie: is up
+dave: is up
+eve: is up
+
+alice: js-script ./validator-escrow-and-quality.js return is 1 within 3300 seconds

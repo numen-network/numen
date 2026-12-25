@@ -1,0 +1,53 @@
+[settings]
+timeout = 3600
+provider = "native"
+
+[relaychain]
+chain = "integration"
+chain_spec_path = "integration-raw.json"
+default_command = "../../target/release/numen"
+default_args = [
+    "-l=info,sub-libp2p=warn,libp2p_swarm=warn,grandpa=debug,grandpa-reporter=debug,state-challenge=debug,runtime::session=debug,pallet_session=debug",
+]
+
+# Pure PoW miner with no validator keys. Produces blocks while validators
+# propagate votes and state proofs across P2P just like production.
+
+[[relaychain.nodes]]
+  name = "miner"
+  validator = false
+  bootnode = true
+  args = ["--miner", "5CiPPseXPECbkjWCa6MnjNokrgYjMqmKndv2rSnekmSK2DjL", "--node-miner", "2"]
+
+# Pure validator nodes (no local miner).
+
+[[relaychain.nodes]]
+  name = "alice"
+  validator = true
+  bootnode = true
+  args = ["--alice"]
+
+[[relaychain.nodes]]
+  name = "bob"
+  validator = true
+  bootnode = true
+  args = ["--bob"]
+
+[[relaychain.nodes]]
+  name = "charlie"
+  validator = true
+  bootnode = true
+  args = ["--charlie"]
+
+[[relaychain.nodes]]
+  name = "dave"
+  validator = true
+  bootnode = true
+  args = ["--dave"]
+
+# Pure observer node (no mining, no validator keys).
+
+[[relaychain.nodes]]
+  name = "eve"
+  validator = false
+  bootnode = true

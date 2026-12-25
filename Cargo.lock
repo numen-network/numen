@@ -7554,12 +7554,14 @@ dependencies = [
 name = "numen"
 version = "1.2.0"
 dependencies = [
+ "async-trait",
  "clap",
  "cumulus-primitives-proof-size-hostfunction",
  "ethereum",
  "ethereum-types",
  "evm-core",
  "fc-rpc-core",
+ "finality-grandpa",
  "frame-benchmarking-cli",
  "frame-metadata-hash-extension",
  "frame-system",
@@ -7570,6 +7572,7 @@ dependencies = [
  "pallet-revive",
  "pallet-transaction-payment",
  "pallet-transaction-payment-rpc",
+ "pallet-validator",
  "parity-scale-codec",
  "poscan",
  "poscan-pow",
@@ -7594,6 +7597,7 @@ dependencies = [
  "sp-api",
  "sp-block-builder",
  "sp-blockchain",
+ "sp-consensus",
  "sp-consensus-grandpa",
  "sp-consensus-pow",
  "sp-core",
@@ -7603,6 +7607,7 @@ dependencies = [
  "sp-inherents",
  "sp-io",
  "sp-keyring",
+ "sp-keystore",
  "sp-runtime",
  "sp-state-machine",
  "sp-timestamp",
@@ -7637,7 +7642,6 @@ dependencies = [
  "pallet-evm-claims",
  "pallet-grandpa",
  "pallet-identity",
- "pallet-im-online",
  "pallet-multisig",
  "pallet-preimage",
  "pallet-prime",
@@ -7679,6 +7683,7 @@ dependencies = [
  "sp-storage",
  "sp-timestamp",
  "sp-transaction-pool",
+ "sp-trie",
  "sp-version",
  "substrate-wasm-builder",
 ]
@@ -8128,25 +8133,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pallet-im-online"
-version = "50.0.0"
-source = "git+https://github.com/paritytech/polkadot-sdk?branch=stable2611#ab6dc25243abd566abec27f3024e80b104759edc"
-dependencies = [
- "frame-benchmarking",
- "frame-support",
- "frame-system",
- "log",
- "pallet-authorship",
- "parity-scale-codec",
- "scale-info",
- "sp-application-crypto",
- "sp-core",
- "sp-io",
- "sp-runtime",
- "sp-staking",
-]
-
-[[package]]
 name = "pallet-message-queue"
 version = "54.0.0"
 source = "git+https://github.com/paritytech/polkadot-sdk?branch=stable2611#ab6dc25243abd566abec27f3024e80b104759edc"
@@ -8558,16 +8544,25 @@ dependencies = [
 name = "pallet-validator"
 version = "0.1.0"
 dependencies = [
+ "finality-grandpa",
  "frame-benchmarking",
  "frame-support",
  "frame-system",
+ "hash-db",
  "log",
  "pallet-balances",
  "pallet-session",
  "parity-scale-codec",
  "scale-info",
+ "sp-consensus-grandpa",
+ "sp-core",
+ "sp-crypto-hashing 0.1.0 (git+https://github.com/paritytech/polkadot-sdk?branch=stable2611)",
  "sp-io",
+ "sp-keystore",
  "sp-runtime",
+ "sp-session",
+ "sp-trie",
+ "trie-db",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 [package]
 name = "pallet-validator"
-description = "Validator lifecycle pallet: lock, auto-renewal, exit, and kick."
+description = "Validator escrow staking, weighted GRANDPA support, voting verification, and state challenge slashing."
 version = "0.1.0"
 license.workspace = true
 authors.workspace = true
@@ -11,30 +11,48 @@ publish = false
 
 [dependencies]
 codec = { features = ["derive"], workspace = true }
+finality-grandpa.workspace = true
 frame-benchmarking = { optional = true, workspace = true }
 frame-support.workspace = true
 frame-system.workspace = true
+hash-db.workspace = true
 log.workspace = true
 pallet-balances.workspace = true
 pallet-session.workspace = true
 scale-info = { features = ["derive"], workspace = true }
+sp-consensus-grandpa.workspace = true
+sp-core.workspace = true
+sp-crypto-hashing.workspace = true
 sp-runtime.workspace = true
+sp-session.workspace = true
+sp-trie.workspace = true
+trie-db.workspace = true
 
 [dev-dependencies]
 sp-io.default-features = true
 sp-io.workspace = true
+sp-keystore.default-features = true
+sp-keystore.workspace = true
 
 [features]
 default = ["std"]
 std = [
 	"codec/std",
+	"finality-grandpa/std",
 	"frame-benchmarking?/std",
 	"frame-support/std",
 	"frame-system/std",
+	"hash-db/std",
 	"pallet-balances/std",
 	"pallet-session/std",
 	"scale-info/std",
+	"sp-consensus-grandpa/std",
+	"sp-core/std",
+	"sp-crypto-hashing/std",
 	"sp-runtime/std",
+	"sp-session/std",
+	"sp-trie/std",
+	"trie-db/std",
 ]
 runtime-benchmarks = [
 	"dep:frame-benchmarking",
@@ -49,4 +67,5 @@ try-runtime = [
 	"frame-system/try-runtime",
 	"pallet-balances/try-runtime",
 	"pallet-session/try-runtime",
+	"sp-runtime/try-runtime",
 ]

@@ -12,7 +12,6 @@ frame_benchmarking::define_benchmarks!(
 	// trait built around `report_equivocation`, so a generated file can
 	// never implement it. Upstream runtimes wire `()` here too.
 	[pallet_validator, Validator]
-	[pallet_im_online, ImOnline]
 	[pallet_treasury, Treasury]
 	// `pallet_bounties` stays out. Its setup funds the pot with a billion
 	// existential deposits. At this chain's one plank ED that falls far short

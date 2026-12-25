@@ -9,7 +9,6 @@ use alloc::{vec, vec::Vec};
 use frame_support::build_struct_json_patch;
 use pallet_transaction_payment::Multiplier;
 use hex_literal::hex;
-use pallet_im_online::sr25519::AuthorityId as ImOnlineId;
 use pallet_revive::{
 	genesis::{Account, ContractData},
 	AccountId32Mapper, AddressMapper,
@@ -43,47 +42,41 @@ const DEV_EVM_ACCOUNTS: [[u8; 20]; 6] = [
 	hex!("c0f0f4ab324c46e55d02d0033343b4be8a55532d"),
 ];
 
-fn dev_validators() -> Vec<(AccountId, GrandpaId, ImOnlineId)> {
+fn dev_validators() -> Vec<(AccountId, GrandpaId)> {
 	vec![
 		(
 			Sr25519Keyring::Alice.to_account_id(),
 			Ed25519Keyring::Alice.public().into(),
-			Sr25519Keyring::Alice.public().into(),
 		)
 	]
 }
 
-fn testnet_validators() -> Vec<(AccountId, GrandpaId, ImOnlineId)> {
+fn testnet_validators() -> Vec<(AccountId, GrandpaId)> {
 	vec![
 		(
 			hex!("d691b51d8e033fee40766cd7ed830a953689a128aa76a084adcfe85ce169b251").into(),
 			hex!("963234b3d31612fe465adf6089b9e6cda6fa2e9489f0bc39fe5cf2cbe53525ad").unchecked_into(),
-			hex!("62ed90b1060d4acc665e1bca4d80a2c646dd2160e5252f3ca7c69485768b3a17").unchecked_into(),
 		),
 	]
 }
 
-fn live_validators() -> Vec<(AccountId, GrandpaId, ImOnlineId)> {
+fn live_validators() -> Vec<(AccountId, GrandpaId)> {
 	vec![
 		(
 			hex!("0c75ace277b402399cf8fb811b871169e5d675f9f7c5c9a72a72c4bb8044d917").into(),
 			hex!("442e9503c1fc1289fa31770fd14735c6c109ee72eec64aa7af63fe200dfcca2c").unchecked_into(),
-			hex!("001ae5824a816a9f2e6b8758d906b624f66a835fd1473f93a8f4cb0057ed6558").unchecked_into(),
 		),
 		(
 			hex!("0c75ace1a6f6b7857e03f08e170590ed34fbded0b415d37de2dda6c2fa2bf85d").into(),
 			hex!("1e2de688a48e6601f348d2a96e5f28b760e1b0a3f5437db5600d6d8fb4f59c15").unchecked_into(),
-			hex!("9a6a8618d85624e1bc9bc28f02b7b2911d310881b5a7e59da739fcf4b0b8c02c").unchecked_into(),
 		),
 		(
 			hex!("0c75ace1f15ade9f7c63fbe5cf37982d9699a2667e14c789f37b5b720cba8e10").into(),
 			hex!("2fb4a53bcbc662cf9fbf572644fe8cb510259bea5e30614c2349da84bf6e8731").unchecked_into(),
-			hex!("18ad57728b13145ade005d1320dc17e66c6d79a1ce438697428766e15972fa5b").unchecked_into(),
 		),
 		(
 			hex!("0c75ace1f34508360008ad6b21df5f69412786019ce84847c8609f239e4d6123").into(),
 			hex!("b55955ce16778ab577f80af54d4e5258d57dd674fc9f64fd782fae9512e9f954").unchecked_into(),
-			hex!("b2d1964319a98bb8d621758947737db7425dca32a83aeb2055799e6b4a73ed49").unchecked_into(),
 		),
 	]
 }
@@ -135,7 +128,7 @@ fn genesis_patch(
 	balances: Vec<(AccountId, u128)>,
 	prime_key: Option<AccountId>,
 	registrars: Vec<AccountId>,
-	validators: Vec<(AccountId, GrandpaId, ImOnlineId)>,
+	validators: Vec<(AccountId, GrandpaId)>,
 	chain_id: u64,
 	initial_difficulty: U256
 ) -> Value {
@@ -143,8 +136,8 @@ fn genesis_patch(
 	let session_keys = validators
 		.iter()
 		.cloned()
-		.map(|(account, grandpa, im_online)| {
-			(account.clone(), account, SessionKeys { grandpa, im_online })
+		.map(|(account, grandpa)| {
+			(account.clone(), account, SessionKeys { grandpa })
 		})
 		.collect();
 
@@ -155,7 +148,7 @@ fn genesis_patch(
 		difficulty: DifficultyConfig { initial_difficulty },
 		session: SessionConfig { keys: session_keys },
 		validator: ValidatorConfig {
-			initial_validators: validators.iter().map(|(a, _, _)| a.clone()).collect::<Vec<_>>(),
+			initial_validators: validators.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>(),
 			..Default::default()
 		},
 		transaction_payment: TransactionPaymentConfig {

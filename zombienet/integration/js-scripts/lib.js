@@ -62,9 +62,19 @@ async function finalizedNumber(api) {
 function watchStream(subscribe, onHead, timeoutBlocks) {
     return new Promise((resolve, reject) => {
         let unsub = null;
+        let stopped = false;
         let firstNum = null;
-        const stop = (fn, v) => { if (unsub) { unsub(); unsub = null; } fn(v); };
+        const stop = (fn, v) => {
+            if (stopped) return;
+            stopped = true;
+            if (unsub) {
+                unsub();
+                unsub = null;
+            }
+            fn(v);
+        };
         subscribe(async (header) => {
+            if (stopped) return;
             try {
                 const num = header.number.toNumber();
                 if (firstNum === null) firstNum = num;
@@ -76,7 +86,12 @@ function watchStream(subscribe, onHead, timeoutBlocks) {
             } catch (e) {
                 stop(reject, e);
             }
-        }).then((u) => { unsub = u; }).catch(reject);
+        })
+            .then((u) => {
+                if (stopped) u();
+                else unsub = u;
+            })
+            .catch((e) => stop(reject, e));
     });
 }
 
@@ -110,21 +125,50 @@ async function waitFinalizedAt(api, height) {
     });
 }
 
-function submitExtrinsic(api, signer, extrinsic) {
+async function submitExtrinsic(api, signer, extrinsic) {
+    const nonce = await api.rpc.system.accountNextIndex(signer.address);
     return new Promise((resolve, reject) => {
+        let unsub = null;
+        let settled = false;
+        const finish = (fn, v) => {
+            if (settled) return;
+            settled = true;
+            if (typeof unsub === "function") {
+                unsub();
+                unsub = null;
+            }
+            fn(v);
+        };
         extrinsic
-            .signAndSend(signer, ({ status, dispatchError, events }) => {
+            .signAndSend(signer, { nonce }, ({ status, dispatchError, events }) => {
+                if (settled) return;
                 if (dispatchError) {
                     let msg = dispatchError.toString();
                     if (dispatchError.isModule) {
                         const decoded = api.registry.findMetaError(dispatchError.asModule);
-                        msg = `${decoded.section}.${decoded.name}: ${decoded.docs.join(" ")}`;
+                        msg = `${decoded.section}.${decoded.name} (${decoded.docs.join(" ")})`;
                     }
-                    return reject(new Error(`extrinsic failed: ${msg}`));
+                    return finish(reject, new Error(`extrinsic failed (${msg})`));
                 }
-                if (status.isInBlock || status.isFinalized) resolve({ status, events });
+                if (
+                    status.isDropped ||
+                    status.isInvalid ||
+                    status.isUsurped ||
+                    status.isRetracted ||
+                    status.isFinalityTimeout
+                ) {
+                    return finish(reject, new Error(`extrinsic failed with status ${status.type}`));
+                }
+                if (status.isInBlock || status.isFinalized) {
+                    const blockHash = status.isInBlock ? status.asInBlock : status.asFinalized;
+                    return finish(resolve, { status, events, blockHash });
+                }
             })
-            .catch(reject);
+            .then((u) => {
+                if (settled) u();
+                else unsub = u;
+            })
+            .catch((e) => finish(reject, e));
     });
 }
 
@@ -144,7 +188,11 @@ async function pair(uri) {
 }
 
 function addressHex(ss58OrBytes) {
-    return u8aToHex(decodeAddress(ss58OrBytes)).toLowerCase();
+    const bytes = decodeAddress(ss58OrBytes);
+    if (bytes.length !== 32) {
+        throw new Error(`expected 32-byte account ID, got ${bytes.length} bytes`);
+    }
+    return u8aToHex(bytes).toLowerCase();
 }
 
 // ------------ PoW ------------

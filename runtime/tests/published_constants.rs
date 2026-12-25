@@ -22,7 +22,7 @@ use numen_runtime::{
 	balances_erc20::IBalancesErc20,
 	configs::{
 		governance::{pallet_custom_origins, Submitter, TracksInfo, TreasurySpender},
-		MINER_FEE_SHARE, ValidatorPotAccount,
+		ValidatorBondEscrowAccount, ValidatorPotAccount, MINER_FEE_SHARE,
 	},
 	dispatch_precompile::IDispatch,
 	AccountId, Authorship, Balance, Balances, BlockReward, Executive, OriginCaller, Preimage,
@@ -302,5 +302,22 @@ fn published_validator_reward_pot_receives_block_rewards_and_fees() {
 
 		let expected_pot_fee = fee_paid - MINER_FEE_SHARE * fee_paid;
 		assert_eq!(Balances::free_balance(&pot), 20 * UNIT + expected_pot_fee);
+	});
+}
+
+#[test]
+fn published_validator_bond_escrow_receives_bonded_stake() {
+	use frame_support::traits::fungible::Mutate;
+
+	let escrow: AccountId = Decode::decode(&mut &published("Validator", "BondEscrow")[..])
+		.expect("Validator.BondEscrow is published as an AccountId");
+	assert_eq!(escrow, ValidatorBondEscrowAccount::get());
+
+	preset_ext(sp_genesis_builder::DEV_RUNTIME_PRESET).execute_with(|| {
+		let alice = Sr25519Keyring::Alice.to_account_id();
+		let bond: Balance = <numen_runtime::Runtime as pallet_validator::Config>::MinBond::get();
+		Balances::set_balance(&alice, bond * 2);
+		assert_ok!(numen_runtime::Validator::lock(RuntimeOrigin::signed(alice), bond));
+		assert_eq!(Balances::free_balance(&escrow), bond);
 	});
 }

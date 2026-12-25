@@ -1,22 +1,26 @@
 # Multi-Node Integration & Zombienet Tests
 
-End-to-end test harness for the numen multi-node network. Drives a 5-node topology with [zombienet](https://github.com/paritytech/zombienet) and exercises PoW production, GRANDPA finality, validator lifecycle (lock/exit), difficulty adjustment, and network-partition recovery.
+End-to-end test harness for the numen multi-node network. Drives 5-node (`zombienet.toml`) and 6-node separated-role (`zombienet-validator-quality.toml`) topologies with [zombienet](https://github.com/paritytech/zombienet) and exercises PoW production, GRANDPA finality, validator lifecycle (escrowed lock/exit), state-challenge slashing, difficulty adjustment, and network-partition recovery.
 
 ## Runtime parameters (`zombienet-runtime` feature)
 
 The node binary used by this harness MUST be compiled with `--features zombienet-runtime`. Otherwise session/lock/cooldown/difficulty timing cannot be observed within scenario timeouts.
 
-With `TargetBlockTime = 20s` (so `MINUTES = 3` blocks) the derived constants are:
+With `TargetBlockTime = 10s` (so `MINUTES = 6` blocks) the derived constants are:
 
 | Constant                         | zombienet-runtime |
 | -------------------------------- | -----------: |
-| `SessionPeriod`                  |       3 mins |
-| `LockAmount`                     |       1 NUMN |
-| `LockDuration`                   |       5 mins |
-| `RenewInterval`                  |       3 mins |
-| `RejoinCooldownPeriod`           |       1 mins |
-| `OfflineThreshold`               |            1 |
-| `MaxValidators`                  |            4 |
+| `SessionPeriod`                  |  30 blocks (5m) |
+| `MinBond`                        |       1 NUMN |
+| `WeightUnit`                     |       1 NUMN |
+| `UnbondingDuration`              |    30 blocks |
+| `CommitAnchorInterval`                |    10 blocks |
+| `StateDisputeWindow`                  |    60 blocks |
+| `RejoinCooldownPeriod`                |    30 blocks |
+| `OfflineThreshold`                    |            2 |
+| `OfflineKickWindow`                   |   180 blocks |
+| `MinActiveValidatorsForOfflineKick`   |            2 |
+| `MaxValidators`                       |            4 |
 | `DifficultyHalflife`             |          60s |
 | `DifficultyBreakThresholdSecs`   |         120s |
 

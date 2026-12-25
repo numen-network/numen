@@ -45,6 +45,11 @@ pub type HostFunctions = (
 /// The minimum period of blocks on which justifications will be imported and generated.
 const GRANDPA_JUSTIFICATION_PERIOD: u32 = 30;
 
+/// Authoring ceiling in bytes, matching the full limit in `numen_runtime::configs::RuntimeBlockLength`.
+/// The runtime applies its normal dispatch ratio separately.
+const DEFAULT_PROPOSER_BLOCK_SIZE_LIMIT: usize = 5 * 1024 * 1024;
+
+/// Components shared by partial node commands and the full service.
 pub type Service = sc_service::PartialComponents<
 	FullClient,
 	FullBackend,
@@ -59,7 +64,15 @@ pub type Service = sc_service::PartialComponents<
 	),
 >;
 
+/// Build node components without enabling mining.
 pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
+	new_partial_with_mining(config, false)
+}
+
+fn new_partial_with_mining(
+	config: &Configuration,
+	is_mining: bool,
+) -> Result<Service, ServiceError> {
 	let telemetry = config
 		.telemetry_endpoints
 		.clone()
@@ -91,7 +104,7 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 	let transaction_pool = sc_transaction_pool::Builder::new(
 		task_manager.spawn_essential_handle(),
 		client.clone(),
-		config.role.is_authority().into(),
+		(config.role.is_authority() || is_mining).into(),
 	)
 	.with_options(config.transaction_pool.clone())
 	.with_prometheus(config.prometheus_registry())
@@ -146,6 +159,7 @@ type PowMiningHandle<L> = sc_consensus_pow::MiningHandle<Block, PowAlgo, L>;
 /// work to external miners.
 pub struct MiningConfig {
 	/// Reward and seed-bound miner address.
+	/// Reward account committed in the proof-of-work digest.
 	pub miner: AccountId,
 	/// Local scan threads. Zero disables the in-process miner.
 	pub node_miner: usize,
@@ -263,7 +277,7 @@ pub fn new_full<
 		select_chain,
 		transaction_pool,
 		other: (grandpa_block_import, grandpa_link, mut telemetry, executor),
-	} = new_partial(&config)?;
+	} = new_partial_with_mining(&config, mining.is_some())?;
 
 	let mut net_config = sc_network::config::FullNetworkConfiguration::<
 		Block,
@@ -342,15 +356,21 @@ pub fn new_full<
 	// ---------- PoW mining (external RPC, plus local scan when node_miner) ----------
 	// The proposal worker feeds both paths. Only how a seal is found differs
 	// (in-process scan vs external submission).
-	let mining_rpc: Option<(Arc<dyn ExternalMiner>, String, String)> =
-		if let Some(MiningConfig { miner, node_miner }) = mining {
-			let proposer_factory = sc_basic_authorship::ProposerFactory::new(
+	let (mining_rpc, inherent_source) = mining
+		.map(|MiningConfig { miner, node_miner }| {
+			let source = Arc::new(crate::validator::ValidatorInherentSource::new(
+				client.clone(),
+				backend.clone(),
+				shared_authority_set.clone(),
+			));
+			let mut proposer_factory = sc_basic_authorship::ProposerFactory::new(
 				task_manager.spawn_handle(),
 				client.clone(),
 				transaction_pool.clone(),
 				prometheus_registry.as_ref(),
 				telemetry.as_ref().map(|x| x.handle()),
 			);
+			proposer_factory.set_default_block_size_limit(DEFAULT_PROPOSER_BLOCK_SIZE_LIMIT);
 
 			let algorithm = PoScanAlgorithm::new(client.clone());
 
@@ -367,6 +387,7 @@ pub fn new_full<
 			log::info!(target: "pow", "🧵 Mining thread(s): {}", node_miner);
 
 			let pre_runtime = codec::Encode::encode(&miner);
+			let inherent_source_worker = source.clone();
 
 			let (mining_handle, mining_worker) = sc_consensus_pow::start_mining_worker(
 				Box::new(pow_block_import),
@@ -377,7 +398,16 @@ pub fn new_full<
 				sync_service.clone(),
 				sync_service.clone(),
 				Some(pre_runtime),
-				move |_, ()| async { Ok(sp_timestamp::InherentDataProvider::from_system_time()) },
+				move |parent, ()| {
+					let source = inherent_source_worker.clone();
+					async move {
+						let validator_idp = source.provider_at(parent);
+						Ok((
+							sp_timestamp::InherentDataProvider::from_system_time(),
+							validator_idp,
+						))
+					}
+				},
 				Duration::from_secs(1),
 				Duration::from_secs(2),
 			);
@@ -400,10 +430,9 @@ pub fn new_full<
 
 			let handle: Arc<dyn ExternalMiner> = Arc::new(mining_handle);
 			let protocol = String::from_utf8_lossy(poscan::POSCAN_PROTOCOL).into_owned();
-			Some((handle, miner.to_ss58check(), protocol))
-		} else {
-			None
-		};
+			((handle, miner.to_ss58check(), protocol), source)
+		})
+		.unzip();
 
 	// A node that keeps every state answers for the blocks Frontier built.
 	let eth = eth_rpc.map(|eth_rpc| {
@@ -470,12 +499,19 @@ pub fn new_full<
 	})?;
 
 	// GRANDPA voter / observer.
+	let (grandpa_keystore, authority) = is_authority
+		.then(|| {
+			let keystore = keystore_container.keystore();
+			let (tapped, vote_rx) = crate::validator::TapKeystore::wrap(keystore.clone());
+			(tapped, AuthorityServices { backend, keystore, vote_rx })
+		})
+		.unzip();
 	let grandpa_config = sc_consensus_grandpa::Config {
 		gossip_duration: Duration::from_secs(2),
 		justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
 		name: None,
 		observer_enabled: false,
-		keystore: is_authority.then(|| keystore_container.keystore()),
+		keystore: grandpa_keystore,
 		local_role: role,
 		telemetry: telemetry.as_ref().map(|x| x.handle()),
 		protocol_name: grandpa_protocol_name,
@@ -500,5 +536,82 @@ pub fn new_full<
 		sc_consensus_grandpa::run_grandpa_voter(grandpa_params)?,
 	);
 
+	spawn_validator_services(
+		&task_manager,
+		ValidatorServicesDeps {
+			client,
+			transaction_pool,
+			sync_oracle: Arc::new(sync_service),
+			authority,
+			inherent_source,
+			justification_stream,
+		},
+	);
+
 	Ok(task_manager)
+}
+
+struct AuthorityServices {
+	backend: Arc<FullBackend>,
+	keystore: sp_keystore::KeystorePtr,
+	vote_rx: tokio::sync::mpsc::Receiver<crate::validator::LocalGrandpaVote>,
+}
+
+struct ValidatorServicesDeps {
+	client: Arc<FullClient>,
+	transaction_pool: Arc<sc_transaction_pool::TransactionPoolHandle<Block>>,
+	sync_oracle: Arc<dyn sp_consensus::SyncOracle + Send + Sync>,
+	authority: Option<AuthorityServices>,
+	inherent_source: Option<Arc<crate::validator::ValidatorInherentSource>>,
+	justification_stream: sc_consensus_grandpa::GrandpaJustificationStream<Block>,
+}
+
+fn spawn_validator_services(task_manager: &TaskManager, deps: ValidatorServicesDeps) {
+	let ValidatorServicesDeps {
+		client,
+		transaction_pool,
+		sync_oracle,
+		authority,
+		inherent_source,
+		justification_stream,
+	} = deps;
+
+	if let Some(AuthorityServices { backend, keystore, vote_rx }) = authority {
+		let verifier_task = crate::validator::run_state_challenge_service(
+			client.clone(),
+			backend,
+			transaction_pool.clone(),
+			keystore,
+			sync_oracle.clone(),
+		);
+		task_manager.spawn_essential_handle().spawn_blocking(
+			"state-challenge-verifier",
+			None,
+			verifier_task,
+		);
+		let vote_reporter_task = crate::validator::run_vote_reporter(
+			client.clone(),
+			transaction_pool,
+			vote_rx,
+			sync_oracle.clone(),
+		);
+		task_manager.spawn_essential_handle().spawn_blocking(
+			"grandpa-vote-reporter",
+			None,
+			vote_reporter_task,
+		);
+	}
+	if let Some(inherent_source) = inherent_source {
+		let commit_collector_task = crate::validator::run_commit_collector(
+			client,
+			justification_stream,
+			sync_oracle,
+			inherent_source,
+		);
+		task_manager.spawn_essential_handle().spawn_blocking(
+			"grandpa-commit-collector",
+			None,
+			commit_collector_task,
+		);
+	}
 }

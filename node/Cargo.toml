@@ -15,12 +15,14 @@ build = "build.rs"
 targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
+async-trait.workspace = true
 clap = { features = ["derive"], workspace = true }
 codec.workspace = true
 ethereum.workspace = true
 ethereum-types.workspace = true
 evm-core.workspace = true
 fc-rpc-core.workspace = true
+finality-grandpa = { workspace = true, default-features = true }
 frame-benchmarking-cli.default-features = true
 frame-benchmarking-cli.workspace = true
 frame-metadata-hash-extension.default-features = true
@@ -29,7 +31,7 @@ frame-system.default-features = true
 frame-system.workspace = true
 futures = { features = ["thread-pool"], workspace = true }
 jsonrpsee = { features = ["http-client", "macros", "server", "ws-client"], workspace = true }
-tokio = { features = ["rt", "time"], workspace = true }
+tokio = { features = ["macros", "rt", "sync", "time"], workspace = true }
 log.workspace = true
 serde = { workspace = true, default-features = true }
 pallet-transaction-payment-rpc.default-features = true
@@ -38,6 +40,8 @@ pallet-transaction-payment.default-features = true
 pallet-transaction-payment.workspace = true
 pallet-revive.default-features = true
 pallet-revive.workspace = true
+pallet-validator.default-features = true
+pallet-validator.workspace = true
 rlp.workspace = true
 sc-basic-authorship.default-features = true
 sc-basic-authorship.workspace = true
@@ -80,6 +84,8 @@ sp-block-builder.default-features = true
 sp-block-builder.workspace = true
 sp-blockchain.default-features = true
 sp-blockchain.workspace = true
+sp-consensus.default-features = true
+sp-consensus.workspace = true
 sp-consensus-grandpa.default-features = true
 sp-consensus-grandpa.workspace = true
 sp-consensus-pow.default-features = true
@@ -98,6 +104,8 @@ sp-io.default-features = true
 sp-io.workspace = true
 sp-keyring.default-features = true
 sp-keyring.workspace = true
+sp-keystore.default-features = true
+sp-keystore.workspace = true
 sp-runtime.default-features = true
 sp-runtime.workspace = true
 sp-state-machine.default-features = true

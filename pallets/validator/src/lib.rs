@@ -1,1014 +1,1153 @@
 //! # Pallet Validator
 //!
-//! Manages the full lifecycle of validators: lock, auto-renewal, exit,
-//! and kick.
+//! Manages validator escrow staking, bond-weighted GRANDPA authority sets,
+//! on-chain GRANDPA vote and commit verification, staggered 128-step state-tree
+//! challenges, finality-gated unbonding, proportional session rewards,
+//! correlation-aware offline kicks with circuit breakers, and full slashing for
+//! proven consensus offenses.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub use finality_grandpa::SignedPrecommit;
+pub use grandpa::{
+	CommitAncestryChain, EquivocationVerifyError, MAX_KEY_OWNER_PROOF_BYTES,
+	MAX_KEY_OWNER_PROOF_NODES,
+};
 pub use pallet::*;
+pub use state_challenge::{
+	challenge_block_for_validator, compute_state_challenge_digest,
+	compute_state_challenge_digest_with_proof, state_challenge_payload,
+	verify_state_challenge_proof, StateChallengeError, CHALLENGES_PER_SESSION, MAX_TRIE_WALK_KEY_BYTES,
+	STATE_CHALLENGE_DOMAIN, STATE_CHALLENGE_STEPS, STATE_SLOT_DOMAIN,
+};
+pub use types::*;
+pub use weights::*;
 
 mod benchmarking;
+mod escrow;
+mod grandpa;
 #[cfg(test)]
 mod mock;
+mod rewards;
+mod session;
+pub mod state_challenge;
 #[cfg(test)]
 mod tests;
-
+#[cfg(any(feature = "try-runtime", test))]
+mod try_state;
+pub mod types;
+mod unsigned;
 pub mod weights;
-pub use weights::*;
 
 extern crate alloc;
 
-use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use alloc::vec::Vec;
 use frame_support::{
-    traits::{
-        fungible::{Inspect as FungibleInspect, Mutate as FungibleMutate},
-        tokens::{Fortitude, Preservation},
-        Currency, Defensive, Get, LockableCurrency,
-    },
-    BoundedVec,
+	pallet_prelude::*,
+	traits::{
+		fungible::{Inspect as FungibleInspect, Mutate as FungibleMutate},
+		Contains, Currency, Get, Time,
+	},
+	BoundedVec,
 };
-use scale_info::TypeInfo;
-use sp_runtime::traits::{CheckedDiv, Saturating, Zero};
+use frame_system::pallet_prelude::{
+	ensure_none, ensure_root, ensure_signed, BlockNumberFor, HeaderFor, OriginFor,
+};
+use sp_consensus_grandpa::{AuthorityId, AuthorityList, AuthoritySignature, SetId};
+use sp_core::H256;
+use sp_runtime::{
+	traits::Zero,
+	transaction_validity::{TransactionPriority, TransactionSource, TransactionValidity},
+};
 
-/// Runtime adapter that lets `pallet-validator` query `pallet-session`
-/// without taking a hard dependency on it.
+fn fraud_challenge_weight<T: Config>(proof_nodes: &ProofNodesOf<T>) -> Weight {
+	T::WeightInfo::challenge_state_proof()
+		.saturating_add(T::WeightInfo::challenge_state_proof_input(proof_nodes.len() as u32))
+}
+
+pub(crate) const LOG_TARGET: &str = "runtime::validator";
+
+/// Whether unsigned validation runs for txpool admission or strict in-block execution.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ValidationMode {
+	Pool,
+	InBlock,
+}
+
+impl ValidationMode {
+	pub(crate) fn is_pool(self) -> bool {
+		matches!(self, Self::Pool)
+	}
+}
+
+/// Maximum GRANDPA commit anchors accepted per session after initial session progress.
+pub(crate) const MAX_ANCHORS_PER_SESSION: u32 = 4;
+
+/// Minimum blocks between monotonic stall-prevote upgrades from the same validator.
+pub const STALL_PREVOTE_UPDATE_COOLDOWN: u32 = 10;
+
+/// Priority headroom reserved below [`Config::UnsignedPriority`] for stall-mode
+/// GRANDPA prevotes, keeping signed transactions strictly lower in pool priority.
+pub const UNSIGNED_STALL_PRIORITY_HEADROOM: TransactionPriority = 1u64 << 62;
+
+/// Lowest priority reserved for unsigned stall prevotes.
+pub const fn stall_prevote_priority_floor(priority: TransactionPriority) -> TransactionPriority {
+	let headroom = if priority < UNSIGNED_STALL_PRIORITY_HEADROOM {
+		priority
+	} else {
+		UNSIGNED_STALL_PRIORITY_HEADROOM
+	};
+	priority.saturating_sub(headroom)
+}
+
+pub(crate) const MAX_UNBONDING_BUCKETS_SCANNED: u32 = 64;
+pub(crate) const RECENT_TIMESTAMP_WINDOW: u32 = 8;
+pub(crate) const STALL_PREVOTE_RETENTION_SESSIONS: u32 = 6;
+pub(crate) const MAX_STALL_ROUND_LINEAR_DELTA: u64 = 32_700;
+pub(crate) const MAX_FORK_HASH_LAG_BLOCKS: u32 = 8;
+pub(crate) const MAX_STALL_PREVOTES_PRUNED_PER_END: u32 = 256;
+pub(crate) const MAX_EQUIVOCATION_RETIRES_PER_SESSION: u32 = 256;
+pub(crate) const MAX_OFFLINE_KICK_HISTORY: u32 = 1_000;
+
+/// Session membership and registered or queued validator keys.
 pub trait SessionInterface<AccountId> {
-    /// Whether `who` has session keys registered. Required so a candidate
-    /// cannot be promoted to the active set without an authoring identity.
-    fn has_keys(who: &AccountId) -> bool;
+	/// Return the GRANDPA key registered for `who` in `pallet_session::NextKeys`, if any.
+	fn next_grandpa_key(who: &AccountId) -> Option<AuthorityId>;
 
-    /// Validators sitting in the current session (`pallet_session::Validators`).
-    /// Read during `end_session` before `pallet-session` overwrites it with `QueuedKeys`.
-    fn validators() -> alloc::vec::Vec<AccountId>;
+	/// Whether `validators` and their `NextKeys` match `pallet_session::QueuedKeys`.
+	fn keys_match_queued(validators: &[AccountId]) -> bool;
 
-    /// Current session index (`pallet_session::CurrentIndex`).
-    fn current_index() -> u32;
+	/// Validators sitting in the current session (`pallet_session::Validators`).
+	fn validators() -> Vec<AccountId>;
+
+	/// Validators queued in `pallet_session::QueuedKeys`.
+	fn queued_validators() -> Vec<AccountId>;
+
+	/// `(AccountId, AuthorityId)` pairs currently stored in `pallet_session::QueuedKeys`.
+	fn queued_grandpa_keys() -> Vec<(AccountId, AuthorityId)>;
+
+	/// Resolve the validator account owning `id` in `pallet_session::QueuedKeys`.
+	fn queued_grandpa_owner(id: &AuthorityId) -> Option<AccountId> {
+		Self::queued_grandpa_keys()
+			.into_iter()
+			.find(|(_, k)| k == id)
+			.map(|(who, _)| who)
+	}
+
+	/// Current session index (`pallet_session::CurrentIndex`).
+	fn current_index() -> u32;
 }
 
-impl<AccountId> SessionInterface<AccountId> for () {
-    fn has_keys(_who: &AccountId) -> bool {
-        true
-    }
+/// GRANDPA authority changes, set-to-session mappings and historical retention.
+pub trait GrandpaInterface<BlockNumber> {
+	/// On-chain `pallet_grandpa::CurrentSetId`.
+	fn current_grandpa_set_id() -> SetId;
 
-    fn validators() -> alloc::vec::Vec<AccountId> {
-        alloc::vec::Vec::new()
-    }
+	/// Whether `pallet-grandpa` currently holds an unenacted `PendingChange`.
+	fn has_pending_grandpa_change() -> bool;
 
-    fn current_index() -> u32 {
-        0
-    }
+	/// Maximum `SetIdSession` entries retained before eviction (`MaxSetIdSessionEntries`).
+	fn max_grandpa_set_id_session_entries() -> u64;
+
+	/// Pending `pallet_grandpa::Stalled` `(delay, median)` request, if any.
+	fn grandpa_stalled() -> Option<(BlockNumber, BlockNumber)>;
+
+	/// Install initial weighted GRANDPA authorities at genesis.
+	fn init_grandpa_genesis_authorities(authorities: AuthorityList);
+
+	/// Schedule a standard or forced GRANDPA authority set change, returning
+	/// whether the change was accepted.
+	fn schedule_grandpa_change(
+		next_authorities: AuthorityList,
+		delay: BlockNumber,
+		forced_median: Option<BlockNumber>,
+	) -> bool;
+
+	/// Clear `Stalled`, remove superseded `SetIdSession` entries in `discard_set_ids`,
+	/// and update `pallet_grandpa::CurrentSetId` to `new_set_id`.
+	fn finish_grandpa_change(
+		new_set_id: SetId,
+		discard_set_ids: Option<core::ops::RangeInclusive<SetId>>,
+	);
+
+	/// Record `pallet_grandpa::SetIdSession` for `set_id`.
+	fn set_grandpa_set_session(set_id: SetId, session_index: u32);
+
+	/// Remove `pallet_grandpa::SetIdSession` for `set_id`.
+	fn remove_grandpa_set_session(set_id: SetId);
+
+	/// Read `pallet_grandpa::SetIdSession` for `set_id`, if recorded.
+	fn grandpa_set_last_session(set_id: SetId) -> Option<u32>;
+
+	/// Return `pallet_session::historical::StoredRange`, if populated.
+	fn historical_stored_range() -> Option<(u32, u32)>;
+
+	/// Prune `pallet_session::historical` entries strictly below `up_to`.
+	fn prune_historical_sessions_up_to(up_to: u32);
+
+	/// Move live set-to-session mappings in descending order, restore archived
+	/// sessions in the resulting gap and advance the current set ID.
+	fn restore_and_shift_grandpa_sets(shift: SetIdShift, restored_sessions: &[(SetId, u32)]);
 }
 
-/// Benchmark-only setup hook.
-///
-/// Both gates guarding `lock` live outside this pallet, so a generic benchmark
-/// cannot walk a candidate past them. The runtime owns that setup, which also
-/// makes the benchmark pay the real cost of both lookups.
+/// Callback invoked immediately after a direct treasury transfer so the runtime
+/// can resync inactive treasury issuance in the same block.
+pub trait OnTreasuryDeposit {
+	/// Resync inactive treasury issuance after transferring funds to the treasury.
+	fn on_treasury_deposit();
+}
+
+impl OnTreasuryDeposit for () {
+	fn on_treasury_deposit() {}
+}
+
+/// Benchmark setup hook preparing identity qualification, session keys, and GRANDPA sets.
 #[cfg(feature = "runtime-benchmarks")]
 pub trait BenchmarkHelper<AccountId> {
-    fn make_eligible(who: &AccountId);
+	/// Qualify `who` under the external identity gate and register session keys.
+	fn make_eligible(who: &AccountId);
+	/// Install `authorities` as the active GRANDPA authority set.
+	fn set_grandpa_authorities(authorities: AuthorityList);
+	/// Populate `pallet-session` sitting and queued validators for rotation benchmarks.
+	fn set_session_validators(_validators: &[AccountId]) {}
 }
 
 #[cfg(feature = "runtime-benchmarks")]
 impl<AccountId> BenchmarkHelper<AccountId> for () {
-    fn make_eligible(_who: &AccountId) {}
+	fn make_eligible(_who: &AccountId) {}
+	fn set_grandpa_authorities(_authorities: AuthorityList) {}
 }
 
-/// Balance type alias derived from the configured `Currency`.
-pub type BalanceOf<T> = <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
+/// Balance type alias derived from [`Config::Currency`].
+pub type BalanceOf<T> =
+	<<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
 
-/// Lifecycle state of a validator's stake.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, MaxEncodedLen)]
-pub enum ValidatorStatus {
-    /// Active in the validator set; eligible for auto-renewal.
-    Active,
-    /// On the way out of the set, either by voluntary exit or by being
-    /// dropped before promotion. Auto-renewal stopped, awaiting expiry.
-    ExitRequested,
-    /// Removed from the active set due to offline or equivocation.
-    /// The specific reason is conveyed by the [`pallet::KickReason`] event.
-    Kicked,
-}
+/// Bounded single trie node byte payload inside a state-challenge fraud proof.
+pub type ProofNodeOf<T> = BoundedVec<u8, <T as Config>::MaxStateProofNodeSize>;
 
-/// Lock record for a validator's stake.
-#[derive(
-    Clone, PartialEq, Eq, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, MaxEncodedLen,
-)]
-pub struct LockInfo<Balance, BlockNumber> {
-    pub amount: Balance,
-    pub lock_block: BlockNumber,
-    pub expiry_block: BlockNumber,
-    pub status: ValidatorStatus,
-}
+/// Bounded list of trie proof nodes inside a state-challenge fraud proof.
+pub type ProofNodesOf<T> = BoundedVec<ProofNodeOf<T>, <T as Config>::MaxStateProofNodes>;
+
+/// Concrete [`GrandpaSetRecord`] bound to runtime types.
+pub type GrandpaSetRecordOf<T> = GrandpaSetRecord<
+	BlockNumberFor<T>,
+	<T as frame_system::Config>::AccountId,
+	<T as Config>::MaxValidators,
+>;
+
+/// Concrete [`SupersededStandardSet`] bound to runtime types.
+pub type SupersededStandardSetOf<T> = SupersededStandardSet<
+	BlockNumberFor<T>,
+	<T as frame_system::Config>::AccountId,
+	<T as Config>::MaxValidators,
+>;
+
+/// Concrete [`ForcedSetWindow`] bound to runtime types.
+pub type ForcedSetWindowOf<T> = ForcedSetWindow<BlockNumberFor<T>>;
+
+/// Concrete [`VerifiedCommit`] bound to runtime types.
+pub type VerifiedCommitOf<T> =
+	VerifiedCommit<<T as frame_system::Config>::AccountId, <T as Config>::MaxValidators>;
 
 #[frame_support::pallet]
 pub mod pallet {
-    use super::*;
-    use frame_support::{
-        pallet_prelude::*,
-        traits::{Contains, Defensive, LockIdentifier, WithdrawReasons},
-    };
-    use frame_system::pallet_prelude::*;
+	use super::*;
 
-    const STORAGE_VERSION: StorageVersion = StorageVersion::new(0);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
-    #[pallet::pallet]
-    #[pallet::storage_version(STORAGE_VERSION)]
-    pub struct Pallet<T>(_);
+	#[pallet::pallet]
+	#[pallet::storage_version(STORAGE_VERSION)]
+	pub struct Pallet<T>(_);
 
-    #[pallet::config]
-    pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        /// Currency used for validator stake locking and session reward payouts.
-        type Currency: LockableCurrency<Self::AccountId, Moment = BlockNumberFor<Self>>
-            + FungibleMutate<Self::AccountId, Balance = BalanceOf<Self>>;
+	#[pallet::config]
+	pub trait Config:
+		frame_system::Config<RuntimeEvent: From<Event<Self>>, Hash = H256>
+	{
+		/// Currency used for escrow transfers, inactive issuance accounting,
+		/// slashing transfers, and session reward payouts.
+		type Currency: Currency<Self::AccountId>
+			+ FungibleInspect<Self::AccountId, Balance = BalanceOf<Self>>
+			+ FungibleMutate<Self::AccountId, Balance = BalanceOf<Self>>;
 
-        /// Adapter bridging session key lookups, the sitting validator list, and the session index.
-        type SessionInterface: SessionInterface<Self::AccountId>;
+		/// Adapter bridging session key lookups, sitting validators, and GRANDPA state.
+		type SessionInterface: SessionInterface<Self::AccountId>
+			+ GrandpaInterface<BlockNumberFor<Self>>;
 
-        /// Session period used for periodic session rotation.
-        #[pallet::constant]
-        type SessionPeriod: Get<BlockNumberFor<Self>>;
+		/// Callback resyncing inactive treasury issuance immediately after direct transfers.
+		type OnTreasuryDeposit: OnTreasuryDeposit;
 
-        /// Delay before the first session starts.
-        #[pallet::constant]
-        type SessionOffset: Get<BlockNumberFor<Self>>;
+		/// Timestamp provider returning current block timestamp in milliseconds.
+		type TimeProvider: Time<Moment = u64>;
 
-        /// Amount to lock when registering as a validator.
-        #[pallet::constant]
-        type LockAmount: Get<BalanceOf<Self>>;
+		/// Session length in blocks.
+		#[pallet::constant]
+		type SessionPeriod: Get<BlockNumberFor<Self>>;
 
-        /// Origin allowed to manage [`StakeExemptAccounts`].
-        type ExemptOrigin: EnsureOrigin<Self::RuntimeOrigin>;
+		/// Initial block offset before periodic session boundaries begin.
+		#[pallet::constant]
+		type SessionOffset: Get<BlockNumberFor<Self>>;
 
-        /// Identity requirement every candidate must pass to join via `lock`.
-        /// Stake exemption does not bypass it. Genesis appointment does, along
-        /// with every other join condition.
-        type IdentityGate: Contains<Self::AccountId>;
+		/// Dedicated escrow account holding all bonded validator funds.
+		#[pallet::constant]
+		type BondEscrow: Get<Self::AccountId>;
 
-        /// Lock duration applied at registration and on each renewal.
-        #[pallet::constant]
-        type LockDuration: Get<BlockNumberFor<Self>>;
+		/// Account holding block rewards and transaction fees for session payout.
+		#[pallet::constant]
+		type RewardPot: Get<Self::AccountId>;
 
-        /// Lock identifier used when calling set_lock on the underlying currency.
-        #[pallet::constant]
-        type LockId: Get<LockIdentifier>;
+		/// Treasury account receiving slashed bonds and unallocated session rewards.
+		#[pallet::constant]
+		type TreasuryAccount: Get<Self::AccountId>;
 
-        /// Upper bound for the number of pending/active validators tracked in storage.
-        #[pallet::constant]
-        type MaxValidators: Get<u32>;
+		/// Minimum bond required to join and earn session rewards.
+		#[pallet::constant]
+		type MinBond: Get<BalanceOf<Self>>;
 
-        /// Interval between auto-renewal sweeps.
-        #[pallet::constant]
-        type RenewInterval: Get<BlockNumberFor<Self>>;
+		/// Balance divisor mapping bond amounts to integer voting and reward weights.
+		#[pallet::constant]
+		type WeightUnit: Get<BalanceOf<Self>>;
 
-        /// Number of consecutive offline sessions that triggers an offline kick.
-        #[pallet::constant]
-        type OfflineThreshold: Get<u32>;
+		/// Identity gate checked when a candidate joins via [`Pallet::lock`].
+		type IdentityGate: Contains<Self::AccountId>;
 
-        /// Block window within which a second offline kick revokes stake exemption.
-        #[pallet::constant]
-        type OfflineSlashWindow: Get<BlockNumberFor<Self>>;
+		/// Unbonding period in blocks starting when a validator leaves the sitting set.
+		#[pallet::constant]
+		type UnbondingDuration: Get<BlockNumberFor<Self>>;
 
-        /// Blocks a kicked validator must wait before staking again.
-        #[pallet::constant]
-        type RejoinCooldownPeriod: Get<BlockNumberFor<Self>>;
+		/// Maximum unbonding payouts executed in a single `end_session` hook.
+		#[pallet::constant]
+		type MaxUnbondingPayoutsPerSession: Get<u32>;
 
-        /// Account holding block rewards and transaction fees for session payout.
-        #[pallet::constant]
-        type RewardPot: Get<Self::AccountId>;
+		/// Upper bound on combined active and pending validators.
+		#[pallet::constant]
+		type MaxValidators: Get<u32>;
 
-        /// Weight information for extrinsics in this pallet.
-        type WeightInfo: WeightInfo;
+		/// Maximum ancestor headers accepted alongside an anchored GRANDPA commit.
+		#[pallet::constant]
+		type MaxVotesAncestries: Get<u32>;
 
-        /// Setup hook that walks a benchmark account past the identity gate
-        /// and the session key check.
-        #[cfg(feature = "runtime-benchmarks")]
-        type BenchmarkHelper: BenchmarkHelper<Self::AccountId>;
-    }
+		/// Target block interval between on-chain GRANDPA commit anchors.
+		#[pallet::constant]
+		type CommitAnchorInterval: Get<BlockNumberFor<Self>>;
 
-    /// Active validator lock records, keyed by account.
-    #[pallet::storage]
-    pub type ValidatorLocks<T: Config> = StorageMap<
-        _,
-        Blake2_128Concat,
-        T::AccountId,
-        LockInfo<BalanceOf<T>, BlockNumberFor<T>>,
-        OptionQuery,
-    >;
+		/// Maximum wall-clock delay in milliseconds for state challenge responses past `H + 1`.
+		#[pallet::constant]
+		type StateChallengeDeadlineMs: Get<u64>;
 
-    /// Validators waiting to be promoted into the active set at the next session boundary.
-    #[pallet::storage]
-	pub type PendingValidators<T: Config> = StorageValue<_, BoundedVec<T::AccountId, T::MaxValidators>, ValueQuery>;
+		/// Maximum block delay for state challenge responses.
+		#[pallet::constant]
+		type StateChallengeMaxBlockDelay: Get<BlockNumberFor<Self>>;
 
-    /// Validators currently selected for the active session. Updated at every session boundary.
-    #[pallet::storage]
-	pub type DesiredValidators<T: Config> = StorageValue<_, BoundedVec<T::AccountId, T::MaxValidators>, ValueQuery>;
+		/// Dispute window in blocks during which submitted state proofs can be challenged.
+		#[pallet::constant]
+		type StateDisputeWindow: Get<BlockNumberFor<Self>>;
 
-    /// Accounts allowed to join the validator set without locking stake.
-    /// Consulted only when a candidate joins via `lock`; validators already
-    /// in the set keep the amount recorded at join time.
-    #[pallet::storage]
-	pub type StakeExemptAccounts<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
+		/// Maximum number of trie nodes accepted in a state-challenge fraud proof.
+		#[pallet::constant]
+		type MaxStateProofNodes: Get<u32>;
 
-    /// Rejoin cooldown deadline per account (block number).
-    #[pallet::storage]
-	pub type RejoinCooldown<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
+		/// Maximum byte length of a single trie node in a state-challenge fraud proof.
+		#[pallet::constant]
+		type MaxStateProofNodeSize: Get<u32>;
 
-    /// Consecutive offline session count per account.
-    #[pallet::storage]
-    pub type OfflineSessionCount<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+		/// Consecutive unqualified sessions required to trigger an automatic offline kick.
+		#[pallet::constant]
+		type OfflineThreshold: Get<u32>;
 
-    /// Block height of the previous offline kick for a stake-exempt validator.
-    #[pallet::storage]
-    pub type LastOfflineKick<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
+		/// Rolling block window for the 24-hour offline-kick circuit breaker.
+		#[pallet::constant]
+		type OfflineKickWindow: Get<BlockNumberFor<Self>>;
 
-    /// Session index when stake exemption was most recently granted.
-    #[pallet::storage]
-    pub type ExemptGrantedSession<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, u32, OptionQuery>;
+		/// Automatic offline kicks pause whenever `active_count` is at or below this floor.
+		#[pallet::constant]
+		type MinActiveValidatorsForOfflineKick: Get<u32>;
 
-    /// Accounts reported as offline during the current session. Cleared when the next session boundary is processed.
-    #[pallet::storage]
-	pub type OfflineThisSession<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
+		/// Blocks a departing or kicked validator must wait before rejoining.
+		#[pallet::constant]
+		type RejoinCooldownPeriod: Get<BlockNumberFor<Self>>;
 
-    /// Accounts reported for GRANDPA equivocation during the current session. Cleared when the next session boundary is processed.
-    #[pallet::storage]
-    pub type EquivocationThisSession<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
+		/// Base priority for unsigned consensus-quality extrinsics.
+		#[pallet::constant]
+		type UnsignedPriority: Get<TransactionPriority>;
 
-    /// Digests of verified GRANDPA equivocation reports already processed.
-    #[pallet::storage]
-    pub type ReportedEquivocations<T: Config> = StorageMap<_, Identity, T::Hash, (), OptionQuery>;
+		/// Weight information for extrinsics and hooks in this pallet.
+		type WeightInfo: WeightInfo;
 
-    /// Session indices already punished per account for GRANDPA equivocation.
-    #[pallet::storage]
-    pub type EquivocatedSessions<T: Config> = StorageMap<_, Blake2_128Concat, (u32, T::AccountId), (), OptionQuery>;
+		/// Setup hook for runtime benchmarks.
+		#[cfg(feature = "runtime-benchmarks")]
+		type BenchmarkHelper: BenchmarkHelper<Self::AccountId>;
+	}
 
-    /// Genesis configuration for `pallet-validator`.
-    ///
-    /// `initial_validators` lists the accounts that must be present in the
-    /// active validator set at block 0. They are appointed by the chain spec
-    /// and stake nothing. Each account still gets a lock record with a zero
-    /// amount so auto-renewal, exit, and kick logic operates on real records.
-    /// Each account is also seeded into [`StakeExemptAccounts`] so it can
-    /// rejoin without stake until the exempt origin removes it.
-    /// The accounts are pushed directly into `DesiredValidators` (not
-    /// `PendingValidators`) so that the very first session already has a
-    /// non-empty authority set for `pallet-session` and downstream consumers
-    /// such as `pallet-grandpa` and `pallet-im-online`.
-    #[pallet::genesis_config]
-    #[derive(frame_support::DefaultNoBound)]
-    pub struct GenesisConfig<T: Config> {
-        pub initial_validators: alloc::vec::Vec<T::AccountId>,
-        #[serde(skip)]
-        pub _phantom: core::marker::PhantomData<T>,
-    }
+	/// Escrowed bond records keyed by validator account.
+	#[pallet::storage]
+	pub type ValidatorBonds<T: Config> = StorageMap<
+		_,
+		Blake2_128Concat,
+		T::AccountId,
+		BondInfo<BalanceOf<T>, BlockNumberFor<T>>,
+		OptionQuery,
+	>;
 
-    #[pallet::genesis_build]
-    impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
-        fn build(&self) {
-            let duration = T::LockDuration::get();
-            let now = BlockNumberFor::<T>::zero();
-            let expiry_block = now.saturating_add(duration);
+	/// Sum of all escrowed bond balances tracked across [`ValidatorBonds`].
+	#[pallet::storage]
+	pub type TotalBondedEscrow<T: Config> = StorageValue<_, BalanceOf<T>, ValueQuery>;
 
-            let mut active: BoundedVec<T::AccountId, T::MaxValidators> = BoundedVec::default();
-            for who in &self.initial_validators {
-                if ValidatorLocks::<T>::contains_key(who) {
-                    continue;
-                }
-                ValidatorLocks::<T>::insert(
-                    who,
-                    LockInfo {
-                        amount: BalanceOf::<T>::zero(),
-                        lock_block: now,
-                        expiry_block,
-                        status: ValidatorStatus::Active,
-                    },
-                );
-                StakeExemptAccounts::<T>::insert(who, ());
-                active
-                    .try_push(who.clone())
-                    .expect("Genesis validators exceed MaxValidators");
-            }
-            DesiredValidators::<T>::put(active);
-        }
-    }
+	/// Validators queued to enter [`DesiredValidators`] at the next session boundary.
+	#[pallet::storage]
+	pub type PendingValidators<T: Config> =
+		StorageValue<_, BoundedVec<T::AccountId, T::MaxValidators>, ValueQuery>;
 
-    #[pallet::event]
-    #[pallet::generate_deposit(pub(super) fn deposit_event)]
-    pub enum Event<T: Config> {
-        /// A validator locked stake. `[who, amount, expiry_block]`
-        ValidatorLocked {
-            who: T::AccountId,
-            amount: BalanceOf<T>,
-            expiry_block: BlockNumberFor<T>,
-        },
-        /// A validator requested voluntary exit.
-        ValidatorExitRequested { who: T::AccountId },
-        /// A validator was kicked (offline or equivocation).
+	/// Validators selected for the active set.
+	#[pallet::storage]
+	pub type DesiredValidators<T: Config> =
+		StorageValue<_, BoundedVec<T::AccountId, T::MaxValidators>, ValueQuery>;
+
+	/// Rejoin cooldown deadline block per account.
+	#[pallet::storage]
+	pub type RejoinCooldown<T: Config> =
+		StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
+
+	/// Consecutive unqualified session count per account.
+	#[pallet::storage]
+	pub type OfflineSessionCount<T: Config> =
+		StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
+
+	/// Unbonding index grouped by session-aligned unlock block.
+	#[pallet::storage]
+	pub type UnbondingAt<T: Config> = StorageDoubleMap<
+		_,
+		Twox64Concat,
+		BlockNumberFor<T>,
+		Blake2_128Concat,
+		T::AccountId,
+		(),
+		OptionQuery,
+	>;
+
+	/// Earliest session-aligned unlock block that may hold unbonding entries.
+	#[pallet::storage]
+	pub type UnbondingCursor<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
+
+	/// Total number of accounts currently indexed in [`UnbondingAt`].
+	#[pallet::storage]
+	pub type TotalUnbondingCount<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+	/// Highest finality block, hash, set ID, and round proven on-chain via GRANDPA commits.
+	#[pallet::storage]
+	pub type AnchoredFinality<T: Config> =
+		StorageValue<_, AnchoredFinalityState<BlockNumberFor<T>>, ValueQuery>;
+
+	/// Consecutive completed sessions with zero newly anchored finality progress.
+	#[pallet::storage]
+	pub type StalledSessions<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+	/// GRANDPA authority set membership, weights, and enactment bounds indexed by `SetId`.
+	#[pallet::storage]
+	pub type GrandpaAuthoritySets<T: Config> =
+		StorageMap<_, Twox64Concat, SetId, GrandpaSetRecordOf<T>, OptionQuery>;
+
+	/// Lowest historical GRANDPA `SetId` cursor not yet pruned after finality advancement.
+	#[pallet::storage]
+	pub type OldestRetainedSetId<T: Config> = StorageValue<_, SetId, ValueQuery>;
+
+	/// Highest GRANDPA `SetId` ever recorded or shifted across live and discarded authority sets.
+	#[pallet::storage]
+	pub type HighestSeenGrandpaSetId<T: Config> = StorageValue<_, SetId, ValueQuery>;
+
+	/// Frozen metadata and finality progress state for the currently sitting session.
+	#[pallet::storage]
+	pub type CurrentSessionSnapshot<T: Config> =
+		StorageValue<_, SessionSnapshot<BlockNumberFor<T>>, OptionQuery>;
+
+	/// Frozen per-validator keys and weights for the currently sitting session.
+	#[pallet::storage]
+	pub type SessionValidators<T: Config> =
+		StorageMap<_, Blake2_128Concat, T::AccountId, SessionValidatorInfo, OptionQuery>;
+
+	/// Reverse map from sitting session GRANDPA key to validator account.
+	#[pallet::storage]
+	pub type SessionGrandpaOwner<T: Config> =
+		StorageMap<_, Blake2_128Concat, AuthorityId, T::AccountId, OptionQuery>;
+
+	/// Sitting validators from the session that just ended, used to schedule unbonding on departure.
+	#[pallet::storage]
+	pub type PreviousSittingValidators<T: Config> =
+		StorageValue<_, BoundedVec<T::AccountId, T::MaxValidators>, ValueQuery>;
+
+	/// Sitting validators with a verified GRANDPA vote recorded during the current session.
+	#[pallet::storage]
+	pub type VotedThisSession<T: Config> =
+		StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
+
+	/// Submitted 128-step state-tree challenge digests awaiting dispute window expiry.
+	#[pallet::storage]
+	pub type StateProofs<T: Config> = StorageDoubleMap<
+		_,
+		Twox64Concat,
+		u32,
+		Blake2_128Concat,
+		(u8, T::AccountId),
+		StateChallengeRecord<BlockNumberFor<T>>,
+		OptionQuery,
+	>;
+
+	/// Verified stall-mode GRANDPA prevotes keyed by `(session_index, validator)`.
+	#[pallet::storage]
+	pub type StallPrevotes<T: Config> = StorageDoubleMap<
+		_,
+		Twox64Concat,
+		u32,
+		Blake2_128Concat,
+		T::AccountId,
+		StallPrevoteRecord<BlockNumberFor<T>>,
+		OptionQuery,
+	>;
+
+	/// Inclusive `(min_session, max_session)` range currently holding [`StallPrevotes`] records.
+	#[pallet::storage]
+	pub type StallPrevoteRange<T: Config> = StorageValue<_, (u32, u32), OptionQuery>;
+
+	/// Generation counter isolating active stall-mode canonical block hash caches from
+	/// retired epochs awaiting bounded pruning.
+	#[pallet::storage]
+	pub type StallCacheEpoch<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+	/// Inclusive `(min_epoch, max_epoch)` range of stall cache generations that currently
+	/// hold entries in [`StallVerifiedBlockHashes`] or [`StallValidatorTargets`].
+	#[pallet::storage]
+	pub type StallCachePruneRange<T: Config> = StorageValue<_, (u32, u32), OptionQuery>;
+
+	/// Reference-counted canonical `(block_hash, refcount)` targets pinned during a stall
+	/// epoch so upgrades remain marked canonical after `System::BlockHash` ages out.
+	#[pallet::storage]
+	pub type StallVerifiedBlockHashes<T: Config> = StorageDoubleMap<
+		_,
+		Twox64Concat,
+		u32,
+		Twox64Concat,
+		BlockNumberFor<T>,
+		(H256, u32),
+		OptionQuery,
+	>;
+
+	/// Latest verified canonical stall-prevote target height per `(epoch, validator)`
+	/// driving `O(1)` reference-counted eviction in [`StallVerifiedBlockHashes`].
+	#[pallet::storage]
+	pub type StallValidatorTargets<T: Config> = StorageDoubleMap<
+		_,
+		Twox64Concat,
+		u32,
+		Blake2_128Concat,
+		T::AccountId,
+		BlockNumberFor<T>,
+		OptionQuery,
+	>;
+
+	/// Deduplication index of pre-upgrade GRANDPA equivocations keyed by `(set_id, account)`.
+	#[pallet::storage]
+	pub type EquivocatedSetIds<T: Config> = StorageDoubleMap<
+		_,
+		Twox64Concat,
+		SetId,
+		Blake2_128Concat,
+		T::AccountId,
+		(),
+		OptionQuery,
+	>;
+
+	/// Compromised GRANDPA authority public keys banned until their offence set leaves retention.
+	#[pallet::storage]
+	pub type EquivocatedAuthorities<T: Config> =
+		StorageMap<_, Blake2_128Concat, AuthorityId, SetId, OptionQuery>;
+
+	/// Deduplicated `(account, authority_id)` equivocation pairs mapped to their retirement `SetId`.
+	#[pallet::storage]
+	pub type EquivocatedAccountKeys<T: Config> =
+		StorageMap<_, Blake2_128Concat, (T::AccountId, AuthorityId), SetId, OptionQuery>;
+
+	/// Reverse retirement queue indexing `(account, authority_id)` equivocation entries by `retire_set_id`.
+	#[pallet::storage]
+	pub type EquivocationRetireQueue<T: Config> = StorageDoubleMap<
+		_,
+		Twox64Concat,
+		SetId,
+		Blake2_128Concat,
+		(T::AccountId, AuthorityId),
+		(),
+		ValueQuery,
+	>;
+
+	/// Superseded standard and rolled-over forced sets retained under each possible
+	/// client `SetId` so equivocations remain slashable until eviction.
+	#[pallet::storage]
+	pub type DiscardedGrandpaSets<T: Config> = StorageMap<
+		_,
+		Twox64Concat,
+		SetId,
+		BoundedVec<SupersededStandardSetOf<T>, ConstU32<MAX_DISCARDED_SETS_PER_ID>>,
+		ValueQuery,
+	>;
+
+	/// Active post-forced-change `SetId` settlement window awaiting quorum commit confirmation.
+	#[pallet::storage]
+	pub type UnsettledForcedSet<T: Config> =
+		StorageValue<_, ForcedSetWindowOf<T>, OptionQuery>;
+
+	/// Archived standard GRANDPA authority sets superseded by an open [`UnsettledForcedSet`] window,
+	/// indexed densely across `0..win.superseded_count`.
+	#[pallet::storage]
+	pub type SupersededGrandpaSets<T: Config> = StorageMap<
+		_,
+		Twox64Concat,
+		u32,
+		SupersededStandardSetOf<T>,
+		OptionQuery,
+	>;
+
+	/// Block height at which the latest scheduled GRANDPA authority set enacts.
+	#[pallet::storage]
+	pub type ActiveSetEnactedBlock<T: Config> =
+		StorageValue<_, BlockNumberFor<T>, ValueQuery>;
+
+	/// Rolling history of offline-kicked effective weights within [`Config::OfflineKickWindow`].
+	#[pallet::storage]
+	pub type RecentOfflineKickWeights<T: Config> = StorageValue<
+		_,
+		BoundedVec<OfflineKickRecord<BlockNumberFor<T>>, ConstU32<MAX_OFFLINE_KICK_HISTORY>>,
+		ValueQuery,
+	>;
+
+	/// Recent `(block_number, timestamp_ms)` pairs used for state-challenge wall-clock deadlines.
+	#[pallet::storage]
+	pub type RecentBlockTimestamps<T: Config> = StorageValue<
+		_,
+		BoundedVec<(BlockNumberFor<T>, u64), ConstU32<RECENT_TIMESTAMP_WINDOW>>,
+		ValueQuery,
+	>;
+
+	/// Transient per-block guard ensuring at most one validator quality inherent executes per block.
+	#[pallet::storage]
+	pub type InherentIncluded<T: Config> = StorageValue<_, bool, ValueQuery>;
+
+	/// Transient single-block cache storing the pre-dispatch verified GRANDPA commit outcome.
+	#[pallet::storage]
+	#[pallet::whitelist_storage]
+	pub type VerifiedAnchorCommitCache<T: Config> =
+		StorageValue<_, (H256, VerifiedCommitOf<T>), OptionQuery>;
+
+	/// Transient single-block cache storing the pre-dispatch verified state-challenge fraud outcome.
+	#[pallet::storage]
+	#[pallet::whitelist_storage]
+	pub type VerifiedFraudChallengeCache<T: Config> =
+		StorageValue<_, (H256, StateChallengeRecord<BlockNumberFor<T>>, H256), OptionQuery>;
+
+	/// Transient single-block cache storing a pre-verified GRANDPA equivocation report.
+	#[pallet::storage]
+	#[pallet::whitelist_storage]
+	pub type VerifiedEquivocationCache<T: Config> =
+		StorageValue<_, (H256, SetId, T::AccountId, AuthorityId), OptionQuery>;
+
+	/// Transient single-block cache storing a pre-dispatch verified stall-mode GRANDPA prevote.
+	#[pallet::storage]
+	#[pallet::whitelist_storage]
+	pub type VerifiedStallPrevoteCache<T: Config> =
+		StorageValue<_, (H256, T::AccountId, bool), OptionQuery>;
+
+	#[pallet::genesis_config]
+	#[derive(frame_support::DefaultNoBound)]
+	pub struct GenesisConfig<T: Config> {
+		/// Initial zero-bond validators seeded at genesis.
+		pub initial_validators: Vec<T::AccountId>,
+		#[serde(skip)]
+		pub _phantom: core::marker::PhantomData<T>,
+	}
+
+	#[pallet::genesis_build]
+	impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
+		fn build(&self) {
+			let mut active: BoundedVec<T::AccountId, T::MaxValidators> = BoundedVec::default();
+			for who in &self.initial_validators {
+				if ValidatorBonds::<T>::contains_key(who) {
+					continue;
+				}
+				ValidatorBonds::<T>::insert(
+					who,
+					BondInfo {
+						amount: BalanceOf::<T>::zero(),
+						unlock_block: None,
+						status: ValidatorStatus::Active,
+					},
+				);
+				active
+					.try_push(who.clone())
+					.expect("Genesis validators exceed MaxValidators");
+			}
+			DesiredValidators::<T>::put(active);
+		}
+	}
+
+	#[pallet::event]
+	#[pallet::generate_deposit(pub(super) fn deposit_event)]
+	pub enum Event<T: Config> {
+		/// A validator bonded or re-entered with escrowed stake.
+		ValidatorBonded {
+			who: T::AccountId,
+			added: BalanceOf<T>,
+			total_bond: BalanceOf<T>,
+		},
+		/// An active validator increased its escrowed bond.
+		ValidatorBondIncreased {
+			who: T::AccountId,
+			added: BalanceOf<T>,
+			total_bond: BalanceOf<T>,
+		},
+		/// A validator requested voluntary exit.
+		ValidatorExitRequested { who: T::AccountId },
+		/// A validator's unbonding countdown was scheduled upon leaving the sitting set.
+		UnbondingScheduled {
+			who: T::AccountId,
+			amount: BalanceOf<T>,
+			unlock_block: BlockNumberFor<T>,
+		},
+		/// A validator was kicked from the active set.
 		ValidatorKicked { who: T::AccountId, reason: KickReason },
-        /// A validator's lock was released after expiry.
-		LockReleased { who: T::AccountId, amount: BalanceOf<T> },
-        /// A GRANDPA equivocation report was processed for an active validator.
-        EquivocationReported { who: T::AccountId },
-        /// A pending validator was dropped before promotion. Its stake stays
-        /// locked until expiry.
-        PendingValidatorDropped { who: T::AccountId },
-        /// An account's stake exemption was granted or revoked.
-        StakeExemptSet { who: T::AccountId, exempt: bool },
-    }
+		/// A validator's escrowed bond was slashed in full to the treasury.
+		ValidatorSlashed {
+			who: T::AccountId,
+			amount: BalanceOf<T>,
+			reason: KickReason,
+		},
+		/// An unbonded validator received its escrowed bond back after finality advanced.
+		BondRefunded { who: T::AccountId, amount: BalanceOf<T> },
+		/// A GRANDPA equivocation report was processed.
+		EquivocationReported { who: T::AccountId },
+		/// A pending candidate was dropped before promotion.
+		PendingValidatorDropped { who: T::AccountId },
+		/// A GRANDPA commit was verified on-chain and advanced anchored finality.
+		FinalityAnchored {
+			set_id: SetId,
+			round: u64,
+			target_number: BlockNumberFor<T>,
+			target_hash: H256,
+			voter_count: u32,
+		},
+		/// An individual GRANDPA precommit vote was recorded for the sitting session.
+		GrandpaVoteRecorded {
+			who: T::AccountId,
+			session_index: u32,
+			round: u64,
+			target_number: BlockNumberFor<T>,
+		},
+		/// A stall-mode GRANDPA prevote was recorded for governance evidence.
+		StallPrevoteRecorded {
+			who: T::AccountId,
+			session_index: u32,
+			round: u64,
+			target_number: BlockNumberFor<T>,
+			target_hash: H256,
+			is_canonical: bool,
+		},
+		/// A state-tree challenge digest was accepted on-chain.
+		StateProofSubmitted {
+			who: T::AccountId,
+			session_index: u32,
+			slot: u8,
+			challenge_block: BlockNumberFor<T>,
+			digest: H256,
+		},
+		/// A fraudulent state-tree challenge submission was proven and slashed.
+		StateProofFraudSlashed {
+			who: T::AccountId,
+			session_index: u32,
+			slot: u8,
+			challenge_block: BlockNumberFor<T>,
+			submitted: H256,
+			expected: H256,
+		},
+		/// Session rewards were distributed by paid weight with remainder routed to treasury.
+		SessionRewardsDistributed {
+			session_index: u32,
+			total_paid: BalanceOf<T>,
+			to_treasury: BalanceOf<T>,
+		},
+		/// Unallocated session rewards were routed directly to treasury.
+		UnallocatedRewardsToTreasury {
+			session_index: u32,
+			amount: BalanceOf<T>,
+		},
+		/// Automatic offline kicks paused by one of the safety circuit breakers.
+		OfflineKickCircuitBreakerTriggered {
+			session_index: u32,
+			unqualified_weight: u64,
+			total_weight: u64,
+			active_count: u32,
+		},
+	}
 
-    /// Reason a validator was removed from the active set.
-    #[derive(
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        Debug,
-        Encode,
-        Decode,
-        DecodeWithMemTracking,
-        TypeInfo,
-        MaxEncodedLen,
-    )]
-    pub enum KickReason {
-        /// Removed for being offline beyond the threshold.
-        Offline,
-        /// Removed for GRANDPA equivocation.
-        Equivocation,
-    }
+	#[pallet::error]
+	pub enum Error<T> {
+		/// Account is already active, queued, or sitting.
+		AlreadyValidator,
+		/// Account has no registered validator bond record.
+		NotValidator,
+		/// Operation is not permitted in the current validator status.
+		InvalidStatus,
+		/// Account is within a rejoin cooldown.
+		InCooldown,
+		/// Account does not have enough transferable balance.
+		InsufficientBalance,
+		/// Submitted bond or top-up amount is below the required minimum.
+		AmountBelowMinimum,
+		/// Arithmetic overflow while computing bond totals.
+		ArithmeticOverflow,
+		/// Combined active and pending validators reached `MaxValidators`.
+		TooManyValidators,
+		/// Caller has not registered session keys.
+		SessionKeysNotRegistered,
+		/// Caller does not satisfy the identity gate.
+		IdentityNotQualified,
+		/// Submitted GRANDPA set ID is unknown or outdated.
+		InvalidAuthoritySet,
+		/// Commit target does not advance anchored finality or exceeds anchor rate limits.
+		CommitNotAdvancing,
+		/// Target block hash does not match the canonical chain in `System::BlockHash`.
+		UnknownBlockHash,
+		/// Vote target or ancestry chain is invalid for the referenced authority set.
+		InvalidVoteTarget,
+		/// Duplicate authority entry inside a GRANDPA commit.
+		DuplicateVoter,
+		/// Authority key is not a member of the referenced authority set or sitting session.
+		UnknownAuthority,
+		/// Cryptographic signature verification failed.
+		InvalidSignature,
+		/// Commit precommits failed to reach strictly greater than 2/3 of total set weight.
+		InsufficientVotingWeight,
+		/// Validator vote was already recorded for this session.
+		AlreadyVoted,
+		/// Finality is not stalled, so stall prevote submission is closed.
+		NotStalled,
+		/// Stall prevote was already recorded or remains within update cooldown.
+		StallPrevoteAlreadyRecorded,
+		/// State challenge slot, session, or block height does not match schedule.
+		InvalidStateChallenge,
+		/// State challenge response arrived outside the allowed block or time window.
+		StateChallengeExpired,
+		/// State challenge submission already exists for this slot and validator.
+		StateProofAlreadySubmitted,
+		/// Referenced state challenge submission does not exist.
+		ProofNotFound,
+		/// Referenced state challenge submission was already proven fraudulent.
+		AlreadyChallenged,
+		/// Dispute window for this state challenge submission has closed.
+		DisputeWindowExpired,
+		/// Supplied block header does not match the recorded challenge block hash or number.
+		InvalidHeader,
+		/// Supplied storage proof could not verify the 128-step state challenge.
+		InvalidStateProof,
+		/// Supplied storage proof confirmed the submitted digest is valid.
+		StateProofValid,
+		/// Offender list for `force_slash_and_kick` must not be empty.
+		EmptyOffenders,
+	}
 
-    #[pallet::error]
-    pub enum Error<T> {
-        /// Account is already a validator.
-        AlreadyValidator,
-        /// Account is not a registered validator.
-        NotValidator,
-        /// Operation not permitted in the current validator status.
-        InvalidStatus,
-        /// Lock has not yet reached its expiry block.
-        LockNotExpired,
-        /// Account is currently within a rejoin cooldown after being kicked.
-        InCooldown,
-        /// Account does not have enough free balance to cover the configured lock.
-        InsufficientBalance,
-        /// The pending validator queue is full.
-        TooManyValidators,
-        /// Caller has not registered session keys.
-        SessionKeysNotRegistered,
-        /// Caller does not pass the configured identity gate.
-        IdentityNotQualified,
-    }
+	#[pallet::hooks]
+	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+		fn on_initialize(_now: BlockNumberFor<T>) -> Weight {
+			Self::clear_transient_block_caches();
+			T::WeightInfo::on_finalize_timestamp()
+		}
 
-    #[pallet::hooks]
-    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
-        fn on_initialize(now: BlockNumberFor<T>) -> Weight {
-            let duration = T::LockDuration::get();
-            let interval = T::RenewInterval::get();
+		fn on_finalize(now: BlockNumberFor<T>) {
+			Self::clear_transient_block_caches();
+			let ts = T::TimeProvider::now();
+			RecentBlockTimestamps::<T>::mutate(|entries| {
+				if entries.is_full() {
+					entries.remove(0);
+				}
+				let _ = entries.try_push((now, ts));
+			});
+		}
 
-            // First pass: collect expired locks and (when enabled) renewal candidates.
-            let mut scanned = 0u32;
-            let mut to_release: alloc::vec::Vec<(T::AccountId, BalanceOf<T>)> =
-                alloc::vec::Vec::new();
-            let mut to_renew: alloc::vec::Vec<T::AccountId> = alloc::vec::Vec::new();
-            for (who, info) in ValidatorLocks::<T>::iter() {
-                scanned.saturating_inc();
-                if info.expiry_block <= now {
-                    to_release.push((who, info.amount));
-                    continue;
-                }
-                if interval.is_zero() || info.status != ValidatorStatus::Active {
-                    continue;
-                }
-                let remaining = info.expiry_block.saturating_sub(now);
-                let elapsed_window = duration.saturating_sub(remaining);
-                if elapsed_window >= interval {
-                    to_renew.push(who);
-                }
-            }
+		#[cfg(feature = "try-runtime")]
+		fn try_state(_now: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
+			Self::do_try_state()
+		}
+	}
 
-            // Release expired locks: drop the currency lock, clear storage, emit event.
-            // Also clear stale liveness-tracking entries keyed by the account.
-            // `RejoinCooldown` is intentionally preserved: it represents a
-            // post-release penalty that must outlive the underlying lock.
-            for (who, amount) in to_release {
-                T::Currency::remove_lock(T::LockId::get(), &who);
-                ValidatorLocks::<T>::remove(&who);
-                OfflineSessionCount::<T>::remove(&who);
-                Self::deposit_event(Event::LockReleased { who, amount });
-            }
+	#[pallet::call]
+	impl<T: Config> Pallet<T> {
+		/// Bond available balance into [`Config::BondEscrow`] to join as a validator,
+		/// increase an active validator's bond, or rejoin from unbonding after cooldown.
+		///
+		/// ## Complexity
+		/// `O(V)` where `V` is `MaxValidators` for queue and sitting membership checks.
+		#[pallet::call_index(0)]
+		#[pallet::weight(T::WeightInfo::lock())]
+		pub fn lock(origin: OriginFor<T>, amount: BalanceOf<T>) -> DispatchResult {
+			let who = ensure_signed(origin)?;
+			Self::do_lock(who, amount)
+		}
 
-            // Renew Active locks whose elapsed window has reached the configured interval.
-            for who in to_renew {
-                ValidatorLocks::<T>::mutate(&who, |maybe_info| {
-                    if let Some(info) = maybe_info {
-                        info.expiry_block = now.saturating_add(duration);
-                        Self::deposit_event(Event::ValidatorLocked {
-                            who: who.clone(),
-                            amount: info.amount,
-                            expiry_block: info.expiry_block,
-                        });
-                    }
-                });
-            }
+		/// Request voluntary exit from the validator set and start rejoin cooldown.
+		///
+		/// Pending candidates unbond immediately, while sitting or queued validators
+		/// finish their committed session before unbonding begins.
+		///
+		/// ## Complexity
+		/// `O(V)` where `V` is `MaxValidators`.
+		#[pallet::call_index(1)]
+		#[pallet::weight(T::WeightInfo::request_exit())]
+		pub fn request_exit(origin: OriginFor<T>) -> DispatchResult {
+			let who = ensure_signed(origin)?;
+			Self::do_request_exit(who)
+		}
 
-            // Billed on the scan length, not on the mutation count. The sweep
-            // reads every lock even when nothing expires, and the benchmark
-            // measures the release path, so a pure scan is covered too.
-            T::WeightInfo::on_initialize(scanned)
-        }
-    }
+		/// Verify a `2/3+` weighted GRANDPA commit with GHOST ancestry headers and
+		/// advance [`AnchoredFinality`].
+		///
+		/// ## Complexity
+		/// `O(P + A)` where `P` is `commit.precommits.len()` and `A` is `votes_ancestries.len()`.
+		#[pallet::call_index(3)]
+		#[pallet::weight((
+			T::WeightInfo::anchor_grandpa_commit((commit.precommits.len() as u32).max(2)),
+			DispatchClass::Operational,
+		))]
+		pub fn anchor_grandpa_commit(
+			origin: OriginFor<T>,
+			set_id: SetId,
+			round: u64,
+			commit: GrandpaCommit<HeaderFor<T>>,
+			votes_ancestries: BoundedVec<HeaderFor<T>, T::MaxVotesAncestries>,
+		) -> DispatchResultWithPostInfo {
+			ensure_none(origin)?;
+			Self::do_anchor_grandpa_commit(set_id, round, commit.0, votes_ancestries)?;
+			Ok(Pays::No.into())
+		}
 
-    #[pallet::call]
-    impl<T: Config> Pallet<T> {
-        /// Lock the configured stake amount for the configured duration and
-        /// queue the caller into [`PendingValidators`] for the next session.
-        ///
-        /// The locked amount and duration are taken from `Config::LockAmount`
-        /// and `Config::LockDuration` respectively; callers do not choose them.
-        ///
-        /// A caller whose previous lock has not expired yet may rejoin, which
-        /// refreshes that lock instead of placing a second one. The refresh
-        /// only ever tightens it, so rejoining never returns stake early.
-        #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::lock())]
-        pub fn lock(origin: OriginFor<T>) -> DispatchResult {
-            let who = ensure_signed(origin)?;
+		/// Record a sitting validator's signed GRANDPA precommit vote for the active session.
+		///
+		/// ## Complexity
+		/// `O(V)` where `V` is `MaxValidators`.
+		#[pallet::call_index(4)]
+		#[pallet::weight((
+			T::WeightInfo::submit_grandpa_vote().saturating_mul(2),
+			DispatchClass::Operational,
+		))]
+		pub fn submit_grandpa_vote(
+			origin: OriginFor<T>,
+			vote: GrandpaVoteInput<BlockNumberFor<T>>,
+			signature: AuthoritySignature,
+			id: AuthorityId,
+		) -> DispatchResultWithPostInfo {
+			ensure_none(origin)?;
+			Self::do_submit_grandpa_vote(&vote, &signature, &id)?;
+			Ok(Pays::No.into())
+		}
 
-            let active = DesiredValidators::<T>::get();
-            let pending = PendingValidators::<T>::get();
-            ensure!(
-                !active.iter().any(|a| a == &who) && !pending.iter().any(|a| a == &who),
-                Error::<T>::AlreadyValidator,
-            );
+		/// Record a validator's signed GRANDPA prevote during a finality stall.
+		///
+		/// ## Complexity
+		/// `O(V)` where `V` is `MaxValidators`.
+		#[pallet::call_index(5)]
+		#[pallet::weight((
+			T::WeightInfo::submit_stall_prevote(),
+			DispatchClass::Operational,
+		))]
+		pub fn submit_stall_prevote(
+			origin: OriginFor<T>,
+			prevote: StallPrevoteInput<BlockNumberFor<T>>,
+			signature: AuthoritySignature,
+			id: AuthorityId,
+		) -> DispatchResultWithPostInfo {
+			ensure_none(origin)?;
+			Self::do_submit_stall_prevote(&prevote, &signature, &id)?;
+			Ok(Pays::No.into())
+		}
 
-            let active_len = active.len() as u32;
-            let pending_len = pending.len() as u32;
-            ensure!(
-                active_len.saturating_add(pending_len) < T::MaxValidators::get(),
-                Error::<T>::TooManyValidators,
-            );
+		/// Submit a sitting validator's signed 128-step state-tree challenge digest.
+		///
+		/// ## Complexity
+		/// `O(1)`.
+		#[pallet::call_index(6)]
+		#[pallet::weight((
+			T::WeightInfo::submit_state_proof().saturating_mul(2),
+			DispatchClass::Operational,
+		))]
+		pub fn submit_state_proof(
+			origin: OriginFor<T>,
+			proof: StateProofInput<BlockNumberFor<T>>,
+			signature: AuthoritySignature,
+			id: AuthorityId,
+		) -> DispatchResultWithPostInfo {
+			ensure_none(origin)?;
+			Self::do_submit_state_proof(proof, signature, id)?;
+			Ok(Pays::No.into())
+		}
 
-            ensure!(
-                T::SessionInterface::has_keys(&who),
-                Error::<T>::SessionKeysNotRegistered,
-            );
+		/// Zero-bounty unsigned fraud challenge verified against `header.state_root()`
+		/// whenever an invalid state-challenge digest lands on-chain.
+		///
+		/// ## Complexity
+		/// `O(N log N)` proof indexing plus 128 bounded walks over the indexed nodes.
+		#[pallet::call_index(7)]
+		#[pallet::weight((
+			fraud_challenge_weight::<T>(proof_nodes),
+			DispatchClass::Operational,
+		))]
+		pub fn challenge_state_proof_unsigned(
+			origin: OriginFor<T>,
+			session_index: u32,
+			slot: u8,
+			offender: T::AccountId,
+			header: HeaderFor<T>,
+			proof_nodes: ProofNodesOf<T>,
+		) -> DispatchResultWithPostInfo {
+			ensure_none(origin)?;
+			Self::do_challenge_state_proof(state_challenge::FraudChallengeRef {
+				session_index,
+				slot,
+				offender: &offender,
+				header: &header,
+				proof_nodes: &proof_nodes,
+			})?;
+			Ok(Pays::No.into())
+		}
 
-            ensure!(
-                T::IdentityGate::contains(&who),
-                Error::<T>::IdentityNotQualified,
-            );
+		/// Signed fallback for submitting a state-challenge fraud proof from external
+		/// watchdogs. Refunds transaction fees when fraud is proven.
+		///
+		/// ## Complexity
+		/// `O(N log N)` proof indexing plus 128 bounded walks over the indexed nodes.
+		#[pallet::call_index(8)]
+		#[pallet::weight((
+			fraud_challenge_weight::<T>(proof_nodes),
+			DispatchClass::Operational,
+		))]
+		pub fn challenge_state_proof(
+			origin: OriginFor<T>,
+			session_index: u32,
+			slot: u8,
+			offender: T::AccountId,
+			header: HeaderFor<T>,
+			proof_nodes: ProofNodesOf<T>,
+		) -> DispatchResultWithPostInfo {
+			let _challenger = ensure_signed(origin)?;
+			Self::do_challenge_state_proof(state_challenge::FraudChallengeRef {
+				session_index,
+				slot,
+				offender: &offender,
+				header: &header,
+				proof_nodes: &proof_nodes,
+			})?;
+			Ok(Pays::No.into())
+		}
 
-            let now = frame_system::Pallet::<T>::block_number();
-            if let Some(deadline) = RejoinCooldown::<T>::get(&who) {
-                if deadline >= now {
-                    return Err(Error::<T>::InCooldown.into());
-                }
-                RejoinCooldown::<T>::remove(&who);
-            }
+		/// Root-only slashing and eviction of silent finality-stalling validators.
+		///
+		/// ## Complexity
+		/// `O(K)` where `K` is `offenders.len()`.
+		#[pallet::call_index(9)]
+		#[pallet::weight(T::WeightInfo::force_slash_and_kick(offenders.len() as u32))]
+		pub fn force_slash_and_kick(
+			origin: OriginFor<T>,
+			offenders: BoundedVec<T::AccountId, T::MaxValidators>,
+		) -> DispatchResult {
+			ensure_root(origin)?;
+			Self::do_force_slash_and_kick(offenders)
+		}
+	}
 
-            let required = Self::required_lock(&who);
-            let fresh_expiry = now.saturating_add(T::LockDuration::get());
+	#[pallet::inherent]
+	impl<T: Config> ProvideInherent for Pallet<T> {
+		type Call = Call<T>;
+		type Error = InherentError;
+		const INHERENT_IDENTIFIER: InherentIdentifier = INHERENT_IDENTIFIER;
 
-            // Relocking refreshes an existing commitment and a refresh must
-            // never weaken it, so both fields keep whichever value binds
-            // harder. Without this, a zero required amount frees the stake
-            // outright, because `set_lock` treats zero as removal.
-            let (amount, expiry_block) = match ValidatorLocks::<T>::get(&who) {
-                Some(previous) => (
-                    previous.amount.max(required),
-                    previous.expiry_block.max(fresh_expiry),
-                ),
-                None => (required, fresh_expiry),
-            };
+		fn create_inherent(data: &InherentData) -> Option<Self::Call> {
+			let payload = data
+				.get_data::<ValidatorInherentPayload<T::AccountId, HeaderFor<T>>>(
+					&Self::INHERENT_IDENTIFIER,
+				)
+				.ok()??;
+			match payload {
+				ValidatorInherentPayload::AnchorCommit {
+					set_id,
+					round,
+					commit,
+					votes_ancestries,
+				} => {
+					let votes_ancestries = BoundedVec::try_from(votes_ancestries).ok()?;
+					Some(Call::anchor_grandpa_commit {
+						set_id,
+						round,
+						commit,
+						votes_ancestries,
+					})
+				},
+				ValidatorInherentPayload::ChallengeStateProof {
+					session_index,
+					slot,
+					offender,
+					header,
+					proof_nodes,
+				} => {
+					let bounded_nodes: Vec<ProofNodeOf<T>> = proof_nodes
+						.into_iter()
+						.map(ProofNodeOf::<T>::try_from)
+						.collect::<Result<Vec<_>, _>>()
+						.ok()?;
+					let proof_nodes = ProofNodesOf::<T>::try_from(bounded_nodes).ok()?;
+					Some(Call::challenge_state_proof_unsigned {
+						session_index,
+						slot,
+						offender,
+						header,
+						proof_nodes,
+					})
+				},
+			}
+		}
 
-            ensure!(
-                T::Currency::free_balance(&who) >= amount,
-                Error::<T>::InsufficientBalance,
-            );
+		fn is_inherent(call: &Self::Call) -> bool {
+			matches!(
+				call,
+				Call::anchor_grandpa_commit { .. }
+					| Call::challenge_state_proof_unsigned { .. }
+			)
+		}
+	}
 
-            PendingValidators::<T>::mutate(|queue| {
-                let _ = queue
-                    .try_push(who.clone())
-                    .defensive_proof("preflight ensures active+pending < MaxValidators");
-            });
+	#[allow(deprecated)]
+	#[pallet::validate_unsigned]
+	impl<T: Config> ValidateUnsigned for Pallet<T> {
+		type Call = Call<T>;
 
-            T::Currency::set_lock(
-                T::LockId::get(),
-                &who,
-                amount,
-                WithdrawReasons::all(),
-            );
+		fn validate_unsigned(source: TransactionSource, call: &Self::Call) -> TransactionValidity {
+			Self::validate_unsigned_call(source, call)
+		}
 
-            ValidatorLocks::<T>::insert(
-                &who,
-                LockInfo {
-                    amount,
-                    lock_block: now,
-                    expiry_block,
-                    status: ValidatorStatus::Active,
-                },
-            );
-
-            Self::deposit_event(Event::ValidatorLocked {
-                who,
-                amount,
-                expiry_block,
-            });
-            Ok(())
-        }
-
-        /// Request voluntary exit from the active validator set.
-        ///
-        /// Only an `Active` validator may call this. The validator's status
-        /// becomes `ExitRequested`, auto-renewal stops, and the account is
-        /// removed from [`PendingValidators`] so it will not be promoted at
-        /// the next session boundary. The underlying currency lock is kept in
-        /// place until its original `expiry_block` is reached; early unlocking
-        /// is not permitted.
-        #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::request_exit())]
-        pub fn request_exit(origin: OriginFor<T>) -> DispatchResult {
-            let who = ensure_signed(origin)?;
-
-            ensure!(
-                !EquivocationThisSession::<T>::contains_key(&who),
-                Error::<T>::InvalidStatus
-            );
-
-            ValidatorLocks::<T>::try_mutate(&who, |maybe_info| -> DispatchResult {
-                let info = maybe_info.as_mut().ok_or(Error::<T>::NotValidator)?;
-                ensure!(
-                    info.status == ValidatorStatus::Active,
-                    Error::<T>::InvalidStatus
-                );
-                info.status = ValidatorStatus::ExitRequested;
-                Ok(())
-            })?;
-
-            Self::remove_from_pending(&who);
-
-            Self::deposit_event(Event::ValidatorExitRequested { who });
-            Ok(())
-        }
-
-        /// Grant or revoke stake exemption for `who`.
-        ///
-        /// Idempotent so the managing origin never has to read state first.
-        /// Revoking does not touch validators already in the set; their lock
-        /// amount was fixed when they joined.
-        #[pallet::call_index(2)]
-        #[pallet::weight(T::WeightInfo::set_stake_exempt())]
-        pub fn set_stake_exempt(
-            origin: OriginFor<T>,
-            who: T::AccountId,
-            exempt: bool,
-        ) -> DispatchResult {
-            T::ExemptOrigin::ensure_origin(origin)?;
-            if exempt {
-                StakeExemptAccounts::<T>::insert(&who, ());
-                ExemptGrantedSession::<T>::insert(&who, T::SessionInterface::current_index());
-            } else {
-                StakeExemptAccounts::<T>::remove(&who);
-                ExemptGrantedSession::<T>::remove(&who);
-            }
-            LastOfflineKick::<T>::remove(&who);
-            Self::deposit_event(Event::StakeExemptSet { who, exempt });
-            Ok(())
-        }
-    }
+		fn pre_dispatch(call: &Self::Call) -> Result<(), TransactionValidityError> {
+			Self::pre_dispatch_call(call)
+		}
+	}
 }
-
-/// Log target for liveness-related diagnostics.
-const LOG_TARGET: &str = "runtime::validator";
 
 impl<T: Config> Pallet<T> {
-    /// Fresh stake `who` must put up to join the validator set. Zero for an
-    /// exempt account, which places no currency lock at all because `set_lock`
-    /// treats zero as removal. It is a floor, not the final amount, since a
-    /// rejoining account keeps whatever its unexpired lock already holds.
-    fn required_lock(who: &T::AccountId) -> BalanceOf<T> {
-        if StakeExemptAccounts::<T>::contains_key(who) {
-            Zero::zero()
-        } else {
-            T::LockAmount::get()
-        }
-    }
-
-    /// Record `who` as offline for the current session.
-    ///
-    /// Intended to be invoked by the runtime adapter that bridges
-    /// `pallet-im-online`'s `ReportUnresponsiveness` into this pallet.
-    /// Repeated calls within the same session are idempotent.
-    pub fn note_offline(who: &T::AccountId) {
-        if !ValidatorLocks::<T>::contains_key(who) {
-            return;
-        }
-        OfflineThisSession::<T>::insert(who, ());
-        log::debug!(
-            target: LOG_TARGET,
-            "validator reported offline for current session",
-        );
-    }
-
-    fn remove_from_pending(who: &T::AccountId) {
-        PendingValidators::<T>::mutate(|queue| {
-            if let Some(pos) = queue.iter().position(|a| a == who) {
-                queue.remove(pos);
-            }
-        });
-    }
-
-    /// Whether the GRANDPA equivocation identified by `report_id` was already recorded.
-    pub fn is_known_equivocation(report_id: &T::Hash) -> bool {
-        ReportedEquivocations::<T>::contains_key(report_id)
-    }
-
-    /// Record a verified GRANDPA equivocation for `(session_index, who)`.
-    ///
-    /// Returns `false` when `report_id` was already processed so the caller can
-    /// reject duplicate offence reports. Multiple rounds within the same
-    /// `session_index` punish `who` at most once.
-    pub fn report_equivocation(report_id: T::Hash, session_index: u32, who: &T::AccountId) -> bool {
-        if ReportedEquivocations::<T>::contains_key(report_id) {
-            return false;
-        }
-        ReportedEquivocations::<T>::insert(report_id, ());
-        if EquivocatedSessions::<T>::contains_key((session_index, who)) {
-            return true;
-        }
-        EquivocatedSessions::<T>::insert((session_index, who), ());
-        match ValidatorLocks::<T>::get(who).map(|info| info.status) {
-            Some(ValidatorStatus::Active | ValidatorStatus::ExitRequested) => {
-                Self::flag_equivocation_this_session(who);
-            }
-            Some(ValidatorStatus::Kicked) | None => {
-                Self::apply_immediate_equivocation(who);
-            }
-        }
-        Self::revoke_stake_exemption(who, Some(session_index));
-        true
-    }
-
-    /// Flag `who` for a GRANDPA equivocation kick at the next session boundary,
-    /// or refresh cooldown immediately when `who` already holds a `Kicked` lock.
-    pub fn note_equivocation(who: &T::AccountId) {
-        match ValidatorLocks::<T>::get(who).map(|info| info.status) {
-            Some(ValidatorStatus::Active | ValidatorStatus::ExitRequested) => {
-                Self::flag_equivocation_this_session(who);
-                Self::revoke_stake_exemption(who, Some(T::SessionInterface::current_index()));
-            }
-            Some(ValidatorStatus::Kicked) => {
-                Self::apply_immediate_equivocation(who);
-                Self::revoke_stake_exemption(who, Some(T::SessionInterface::current_index()));
-            }
-            None => {
-                log::debug!(
-                    target: LOG_TARGET,
-                    "equivocation report ignored for unknown account",
-                );
-            }
-        }
-    }
-
-    fn revoke_stake_exemption(who: &T::AccountId, offence_session: Option<u32>) {
-        if let Some(session) = offence_session
-            && session < ExemptGrantedSession::<T>::get(who).unwrap_or(0)
-        {
-            return;
-        }
-        if StakeExemptAccounts::<T>::take(who).is_some() {
-            ExemptGrantedSession::<T>::remove(who);
-            LastOfflineKick::<T>::remove(who);
-            Self::deposit_event(Event::StakeExemptSet {
-                who: who.clone(),
-                exempt: false,
-            });
-        }
-    }
-
-    fn flag_equivocation_this_session(who: &T::AccountId) {
-        if EquivocationThisSession::<T>::contains_key(who) {
-            return;
-        }
-        EquivocationThisSession::<T>::insert(who, ());
-        Self::deposit_event(Event::EquivocationReported { who: who.clone() });
-        log::info!(
-            target: LOG_TARGET,
-            "equivocation reported, kick deferred to next session boundary",
-        );
-    }
-
-    fn apply_immediate_equivocation(who: &T::AccountId) {
-        Self::remove_from_pending(who);
-        let deadline = frame_system::Pallet::<T>::block_number()
-            .saturating_add(T::RejoinCooldownPeriod::get());
-        RejoinCooldown::<T>::mutate(who, |existing| {
-            *existing = Some(existing.map_or(deadline, |prev| prev.max(deadline)));
-        });
-        Self::deposit_event(Event::EquivocationReported { who: who.clone() });
-    }
-
-    /// Transition `who` to `Kicked`, start the rejoin cooldown, and clear
-    /// transient offline state. Offline kicks apply only to `Active` locks so
-    /// voluntary exits are preserved. Equivocation kicks apply to both `Active`
-    /// and `ExitRequested` locks and also drop queued re-entries.
-    fn kick_validator(who: &T::AccountId, reason: KickReason) -> bool {
-        let can_kick = |status| match reason {
-            KickReason::Equivocation => {
-                matches!(status, ValidatorStatus::Active | ValidatorStatus::ExitRequested)
-            }
-            KickReason::Offline => status == ValidatorStatus::Active,
-        };
-        let mut kicked = false;
-        ValidatorLocks::<T>::mutate(who, |maybe_info| {
-            if let Some(info) = maybe_info
-                && can_kick(info.status)
-            {
-                info.status = ValidatorStatus::Kicked;
-                kicked = true;
-            }
-        });
-        if !kicked {
-            return false;
-        }
-        if reason == KickReason::Equivocation {
-            Self::remove_from_pending(who);
-        }
-        let now = frame_system::Pallet::<T>::block_number();
-        let cooldown = T::RejoinCooldownPeriod::get();
-        RejoinCooldown::<T>::insert(who, now.saturating_add(cooldown));
-        OfflineSessionCount::<T>::remove(who);
-        OfflineThisSession::<T>::remove(who);
-        Self::deposit_event(Event::ValidatorKicked {
-            who: who.clone(),
-            reason,
-        });
-        if reason == KickReason::Offline && StakeExemptAccounts::<T>::contains_key(who) {
-            let window = T::OfflineSlashWindow::get();
-            let repeat = LastOfflineKick::<T>::get(who)
-                .is_some_and(|prev| now.saturating_sub(prev) <= window);
-            if repeat {
-                Self::revoke_stake_exemption(who, None);
-            } else {
-                LastOfflineKick::<T>::insert(who, now);
-            }
-        }
-        true
-    }
-
-    /// Split the reducible balance of `RewardPot` equally across validators
-    /// sitting in the ending session that remain `Active` in `desired` and were
-    /// neither reported offline nor flagged for equivocation.
-    fn distribute_session_rewards(
-        sitting: &[T::AccountId],
-        desired: &alloc::collections::BTreeSet<&T::AccountId>,
-    ) {
-        let eligible: alloc::vec::Vec<&T::AccountId> = sitting
-            .iter()
-            .filter(|who| {
-                desired.contains(who)
-                    && ValidatorLocks::<T>::get(*who)
-                        .is_some_and(|info| info.status == ValidatorStatus::Active)
-                    && !OfflineThisSession::<T>::contains_key(*who)
-                    && !EquivocationThisSession::<T>::contains_key(*who)
-            })
-            .collect();
-        let Ok(count_u32) = u32::try_from(eligible.len()) else {
-            return;
-        };
-        if count_u32 == 0 {
-            return;
-        }
-
-        let pot = T::RewardPot::get();
-        let distributable = <T::Currency as FungibleInspect<T::AccountId>>::reducible_balance(
-            &pot,
-            Preservation::Preserve,
-            Fortitude::Polite,
-        );
-        let count = BalanceOf::<T>::from(count_u32);
-        let Some(share) = distributable.checked_div(&count) else {
-            return;
-        };
-        if share.is_zero() {
-            return;
-        }
-
-        for who in eligible {
-            let _ = <T::Currency as FungibleMutate<T::AccountId>>::transfer(
-                &pot,
-                who,
-                share,
-                Preservation::Preserve,
-            )
-            .defensive();
-        }
-    }
-
-    /// Apply deferred GRANDPA equivocation kicks at a session boundary.
-    ///
-    /// For each account flagged via `note_equivocation` during the session,
-    /// flip the status to `Kicked`, record a rejoin cooldown, and emit
-    /// `ValidatorKicked`. Performing this here keeps the status transition
-    /// atomic with removal from the active set (done by `new_session`), so an
-    /// equivocator is never simultaneously `Kicked` and still a member of
-    /// `DesiredValidators`. Runs before `process_offline_counters` so an
-    /// equivocation kick takes precedence over a concurrent offline kick for
-    /// the same account.
-    fn process_equivocations() {
-        let flagged: alloc::vec::Vec<T::AccountId> =
-            EquivocationThisSession::<T>::drain().map(|(who, _)| who).collect();
-        for who in flagged {
-            if Self::kick_validator(&who, KickReason::Equivocation) {
-                log::info!(
-                    target: LOG_TARGET,
-                    "validator kicked due to GRANDPA equivocation",
-                );
-            }
-        }
-    }
-
-    /// Update offline counters for validators sitting in the ending session and
-    /// kick any validator reaching `OfflineThreshold`.
-    ///
-    /// Only accounts in both `sitting` and `desired` with an `Active` lock
-    /// participate. Departing accounts and queued entrants keep their prior
-    /// `OfflineSessionCount` untouched.
-    fn process_offline_counters(
-        sitting: &[T::AccountId],
-        desired: &alloc::collections::BTreeSet<&T::AccountId>,
-    ) {
-        let threshold = T::OfflineThreshold::get();
-
-        for who in sitting {
-            let is_active = desired.contains(who)
-                && ValidatorLocks::<T>::get(who)
-                    .is_some_and(|info| info.status == ValidatorStatus::Active);
-            if !is_active {
-                continue;
-            }
-
-            if OfflineThisSession::<T>::take(who).is_none() {
-                if OfflineSessionCount::<T>::contains_key(who) {
-                    OfflineSessionCount::<T>::remove(who);
-                }
-                continue;
-            }
-
-            let count = OfflineSessionCount::<T>::get(who).saturating_add(1);
-            if count < threshold {
-                OfflineSessionCount::<T>::insert(who, count);
-                log::debug!(
-                    target: LOG_TARGET,
-                    "offline counter incremented to {} (threshold {})",
-                    count,
-                    threshold,
-                );
-                continue;
-            }
-
-            if Self::kick_validator(who, KickReason::Offline) {
-                log::info!(
-                    target: LOG_TARGET,
-                    "validator kicked after {} consecutive offline sessions",
-                    threshold,
-                );
-            }
-        }
-
-        // Drop leftover entries reported outside the sitting set.
-        let _ = OfflineThisSession::<T>::clear(u32::MAX, None);
-    }
-}
-
-/// Drives `pallet-session` from the validator lifecycle storage.
-///
-/// At every new session, the active set is recomputed from current
-/// `DesiredValidators` that remain `Active` with registered session keys, plus
-/// `PendingValidators` that remain `Active` with registered session keys.
-///
-/// Returns `Some(_)` only when the resulting set differs from the previous
-/// active set, matching the `pallet-session` convention.
-impl<T: Config> pallet_session::SessionManager<T::AccountId> for Pallet<T> {
-    fn new_session(_new_index: u32) -> Option<alloc::vec::Vec<T::AccountId>> {
-        let previous = DesiredValidators::<T>::get();
-
-        let is_active = |who: &T::AccountId| {
-            ValidatorLocks::<T>::get(who)
-                .map(|info| info.status == ValidatorStatus::Active)
-                .unwrap_or(false)
-        };
-
-        let exit_missing_keys = |who: &T::AccountId| {
-            ValidatorLocks::<T>::mutate(who, |maybe_info| {
-                if let Some(info) = maybe_info {
-                    info.status = ValidatorStatus::ExitRequested;
-                }
-            });
-            OfflineThisSession::<T>::remove(who);
-            Self::deposit_event(Event::ValidatorExitRequested { who: who.clone() });
-        };
-
-        // A dropped candidate keeps its stake until `expiry_block`, like every
-        // other way out of the set. Only the status has to leave `Active`,
-        // otherwise auto-renewal would keep extending a lock that no longer
-        // belongs to anyone in the set.
-        let drop_pending_candidate = |who: &T::AccountId| {
-            ValidatorLocks::<T>::mutate(who, |maybe_info| {
-                if let Some(info) = maybe_info {
-                    info.status = ValidatorStatus::ExitRequested;
-                }
-            });
-            OfflineThisSession::<T>::remove(who);
-            Self::deposit_event(Event::PendingValidatorDropped { who: who.clone() });
-        };
-
-        let mut next: BoundedVec<T::AccountId, T::MaxValidators> = BoundedVec::default();
-        for who in previous.iter() {
-            if !is_active(who) {
-                continue;
-            }
-            if !T::SessionInterface::has_keys(who) {
-                exit_missing_keys(who);
-                continue;
-            }
-            // Bound is identical to `previous`'s, so this push cannot exceed it.
-            let _ = next.try_push(who.clone());
-        }
-
-        let pending = PendingValidators::<T>::take();
-        for who in pending.into_iter() {
-            if !is_active(&who) || next.iter().any(|a| a == &who) {
-                continue;
-            }
-            if !T::SessionInterface::has_keys(&who)
-            || next.is_full() {
-                drop_pending_candidate(&who);
-                continue;
-            }
-            let _ = next.try_push(who);
-        }
-
-        // Always commit the recomputed set to our own storage so that
-        // downstream checks (e.g. `lock`'s membership gate) see the truth,
-        // even when we hide an empty set from `pallet-session` below.
-        DesiredValidators::<T>::put(&next);
-
-        if next == previous {
-            return None;
-        }
-        // Empty-set fallback
-        //
-        // If every active validator was just dropped (exit, kick, or expiry)
-        // and no replacement is pending, returning `Some(empty)` would hand
-        // `pallet-session` an empty authority set and brick downstream
-        // consumers (`pallet-grandpa`, `pallet-im-online`). Instead we return
-        // `None` so the previous authority set is retained on-chain. Those
-        // validators have no lock anymore, so they will not actually vote;
-        // GRANDPA finality stalls naturally while PoW keeps producing blocks
-        // until a new validator locks and the next session boundary swaps
-        // the set in. Our own `DesiredValidators` storage was updated above
-        // so callers querying membership see the real state.
-        if next.is_empty() && !previous.is_empty() {
-            return None;
-        }
-        Some(next.into_inner())
-    }
-
-    fn end_session(_end_index: u32) {
-        let sitting = T::SessionInterface::validators();
-        let desired_vec = DesiredValidators::<T>::get();
-        let desired: alloc::collections::BTreeSet<&T::AccountId> = desired_vec.iter().collect();
-        Self::distribute_session_rewards(&sitting, &desired);
-        Self::process_equivocations();
-        Self::process_offline_counters(&sitting, &desired);
-    }
-
-    fn start_session(_start_index: u32) {}
-
-    fn new_session_genesis(_new_index: u32) -> Option<alloc::vec::Vec<T::AccountId>> { Some(DesiredValidators::<T>::get().into_inner()) }
-}
-
-/// `pallet-session/historical` specialization. We do not maintain a separate
-/// full-identification for validators (no nominator/exposure data), so the
-/// identification is `()`. The new-session set is the same one produced by
-/// the base `SessionManager`, zipped with unit identifications.
-impl<T: Config> pallet_session::historical::SessionManager<T::AccountId, ()> for Pallet<T> {
-    fn new_session(new_index: u32) -> Option<alloc::vec::Vec<(T::AccountId, ())>> {
-        <Self as pallet_session::SessionManager<T::AccountId>>::new_session(new_index)
-            .map(|v| v.into_iter().map(|id| (id, ())).collect())
-    }
-
-    fn end_session(end_index: u32) {
-        <Self as pallet_session::SessionManager<T::AccountId>>::end_session(end_index);
-    }
-
-    fn start_session(start_index: u32) {
-        <Self as pallet_session::SessionManager<T::AccountId>>::start_session(start_index);
-    }
-
-    fn new_session_genesis(new_index: u32) -> Option<alloc::vec::Vec<(T::AccountId, ())>> {
-        <Self as pallet_session::SessionManager<T::AccountId>>::new_session_genesis(new_index)
-            .map(|v| v.into_iter().map(|id| (id, ())).collect())
-    }
-
+	fn clear_transient_block_caches() {
+		if InherentIncluded::<T>::exists() {
+			InherentIncluded::<T>::kill();
+		}
+		if VerifiedAnchorCommitCache::<T>::exists() {
+			VerifiedAnchorCommitCache::<T>::kill();
+		}
+		if VerifiedFraudChallengeCache::<T>::exists() {
+			VerifiedFraudChallengeCache::<T>::kill();
+		}
+		if VerifiedEquivocationCache::<T>::exists() {
+			VerifiedEquivocationCache::<T>::kill();
+		}
+		if VerifiedStallPrevoteCache::<T>::exists() {
+			VerifiedStallPrevoteCache::<T>::kill();
+		}
+	}
 }

@@ -20,7 +20,6 @@ use frame_system::{
 	limits::{BlockLength, BlockWeights},
 	EnsureRoot,
 };
-use pallet_session::PeriodicSessions;
 use pallet_transaction_payment::{FungibleAdapter, Multiplier, MultiplierUpdate};
 use scale_info::TypeInfo;
 use sp_runtime::{
@@ -33,13 +32,18 @@ pub mod evm;
 pub mod governance;
 pub mod identity;
 pub mod poscan;
+pub mod validator;
+
+pub use validator::{
+	GrandpaSetEquivocationSystem, GrandpaWeightInfo, SessionPeriod, ValidatorBondEscrowAccount,
+	ValidatorMaxCount, ValidatorUnsignedPriority, WeightedGrandpaSessionHandler,
+};
 
 // Local module imports
 use super::{
-	AccountId, Balance, Balances, Block, BlockNumber, Bounties, ChildBounties, Hash, Nonce,
-	OriginCaller, PalletInfo, Preimage, Runtime, RuntimeCall, RuntimeEvent, RuntimeFreezeReason,
-	RuntimeHoldReason, RuntimeOrigin, RuntimeTask, Session, SessionKeys, Signature, System,
-	Treasury, Validator, EXISTENTIAL_DEPOSIT, UNIT, VERSION, DAYS, MINUTES
+	AccountId, Balance, Balances, Block, BlockNumber, Bounties, ChildBounties, Hash,
+	Nonce, OriginCaller, PalletInfo, Preimage, Runtime, RuntimeCall, RuntimeEvent,
+	RuntimeFreezeReason, RuntimeHoldReason, RuntimeOrigin, RuntimeTask, Signature, System, Treasury, DAYS, EXISTENTIAL_DEPOSIT, UNIT, VERSION,
 };
 
 pub(crate) const NORMAL_DISPATCH_RATIO: Perbill = Perbill::from_percent(75);
@@ -398,12 +402,16 @@ impl InstanceFilter<RuntimeCall> for ProxyType {
 			// together with direct transfers. Nested calls in a utility batch
 			// inherit this filter through the origin. `vested_transfer` is the
 			// only vesting call that moves funds, the rest only rewrite locks
-			// on an account that already holds them.
+			// on an account that already holds them. `Validator::lock` moves
+			// funds into `BondEscrow`, so it is excluded here as well.
+			// `Validator::request_exit` leaves funds untouched and remains
+			// allowed, so a `NonTransfer` proxy can withdraw a validator from the set.
 			ProxyType::NonTransfer => !matches!(
 				c,
 				RuntimeCall::Balances(..)
 					| RuntimeCall::Revive(..)
 					| RuntimeCall::Vesting(pallet_vesting::Call::vested_transfer { .. })
+					| RuntimeCall::Validator(pallet_validator::Call::lock { .. })
 			),
 			ProxyType::Governance => matches!(
 				c,
@@ -474,27 +482,6 @@ impl pallet_difficulty::Config for Runtime {
 	type WeightInfo = pallet_difficulty::weights::SubstrateWeight<Runtime>;
 }
 
-parameter_types! {
-	/// Maximum number of blocks a GRANDPA equivocation report transaction is
-	/// considered valid for inclusion before expiring from the pool.
-	pub const GrandpaReportLongevity: u64 = 25;
-}
-
-impl pallet_grandpa::Config for Runtime {
-	type RuntimeEvent = RuntimeEvent;
-	type WeightInfo = ();
-	type MaxAuthorities = ConstU32<1000>;
-	type MaxNominators = ConstU32<0>;
-	type MaxSetIdSessionEntries = ConstU64<168>;
-	type KeyOwnerProof = sp_session::MembershipProof;
-	type EquivocationReportSystem = pallet_grandpa::EquivocationReportSystem<
-		Self,
-		GrandpaOffenceReporter,
-		pallet_session::historical::Pallet<Runtime>,
-		GrandpaReportLongevity,
-	>;
-}
-
 /// Block-author finder shared by `pallet-authorship` and `pallet-reward`.
 ///
 /// The internal and external miners write the block author as the payload of a
@@ -523,293 +510,6 @@ impl frame_support::traits::FindAuthor<AccountId> for PowFindAuthor {
 impl pallet_authorship::Config for Runtime {
 	type FindAuthor = PowFindAuthor;
 	type EventHandler = ();
-}
-
-/// `pallet-session/historical` configuration.
-///
-/// Full identification is unit because this chain does not maintain exposures
-/// or nominator stakes. The historical trie is required to validate GRANDPA
-/// equivocation key-ownership proofs against the session in which the offence
-/// occurred.
-impl pallet_session::historical::Config for Runtime {
-	type RuntimeEvent = RuntimeEvent;
-	type FullIdentification = ();
-	type FullIdentificationOf = UnitIdentification;
-}
-
-impl pallet_session::Config for Runtime {
-	type RuntimeEvent = RuntimeEvent;
-	type ValidatorId = AccountId;
-	type ValidatorIdOf = ConvertInto;
-	type ShouldEndSession = PeriodicSessions<SessionPeriod, SessionOffset>;
-	type NextSessionRotation = PeriodicSessions<SessionPeriod, SessionOffset>;
-	type SessionManager = pallet_session::historical::NoteHistoricalRoot<Runtime, Validator>;
-	type SessionHandler = <SessionKeys as sp_runtime::traits::OpaqueKeys>::KeyTypeIdProviders;
-	type Keys = SessionKeys;
-	type DisablingStrategy = ();
-	type WeightInfo = pallet_session::weights::SubstrateWeight<Runtime>;
-	type Currency = Balances;
-	type KeyDeposit = ConstU128<0>;
-}
-
-parameter_types! {
-	pub const ValidatorLockId: frame_support::traits::LockIdentifier = *b"validatr";
-}
-
-#[cfg(not(feature = "zombienet-runtime"))]
-parameter_types! {
-	pub const SessionPeriod: BlockNumber = 10 * MINUTES;
-	pub const SessionOffset: BlockNumber = 0;
-}
-
-#[cfg(not(feature = "zombienet-runtime"))]
-impl pallet_validator::Config for Runtime {
-	type Currency = Balances;
-	type SessionInterface = ValidatorSessionAdapter;
-	type SessionPeriod = SessionPeriod;
-	type SessionOffset = SessionOffset;
-	type LockAmount = ConstU128<{ 100_000_000 * UNIT }>;
-	type ExemptOrigin = pallet_prime::EnsurePrime<Runtime>;
-	type IdentityGate = governance::QualifiedIdentity;
-	type LockDuration = ConstU32<{ 180 * DAYS }>;
-	type LockId = ValidatorLockId;
-	type MaxValidators = ConstU32<1_000>;
-	#[allow(clippy::identity_op)]
-	type RenewInterval = ConstU32<{ 1 * DAYS }>;
-	type OfflineThreshold = ConstU32<6>;
-	type OfflineSlashWindow = ConstU32<{ 30 * DAYS }>;
-	#[allow(clippy::identity_op)]
-	type RejoinCooldownPeriod = ConstU32<{ 1 * DAYS }>;
-	type RewardPot = ValidatorPotAccount;
-	type WeightInfo = pallet_validator::weights::SubstrateWeight<Runtime>;
-	#[cfg(feature = "runtime-benchmarks")]
-	type BenchmarkHelper = ValidatorBenchmarkHelper;
-}
-
-#[cfg(feature = "zombienet-runtime")]
-parameter_types! {
-	pub const SessionPeriod: BlockNumber = 5 * MINUTES;
-	pub const SessionOffset: BlockNumber = 0 * MINUTES;
-}
-
-#[cfg(feature = "zombienet-runtime")]
-impl pallet_validator::Config for Runtime {
-	type Currency = Balances;
-	type SessionInterface = ValidatorSessionAdapter;
-	type SessionPeriod = SessionPeriod;
-	type SessionOffset = SessionOffset;
-	type LockAmount = ConstU128<{ 1 * UNIT }>;
-	type ExemptOrigin = pallet_prime::EnsurePrime<Runtime>;
-	type IdentityGate = governance::QualifiedIdentity;
-	type LockDuration = ConstU32<{ SessionPeriod::get() + 2 * MINUTES }>;
-	type LockId = ValidatorLockId;
-	type MaxValidators = ConstU32<4>;
-	type RenewInterval = ConstU32<{ 3 * MINUTES }>;
-	type OfflineThreshold = ConstU32<1>;
-	type OfflineSlashWindow = ConstU32<{ 30 * DAYS }>;
-	type RejoinCooldownPeriod = ConstU32<{ SessionPeriod::get() + 5 * MINUTES }>;
-	type RewardPot = ValidatorPotAccount;
-	type WeightInfo = pallet_validator::weights::SubstrateWeight<Runtime>;
-	#[cfg(feature = "runtime-benchmarks")]
-	type BenchmarkHelper = ValidatorBenchmarkHelper;
-}
-
-/// Adapter wiring `pallet_validator::SessionInterface` to `pallet-session`.
-pub struct ValidatorSessionAdapter;
-
-impl pallet_validator::SessionInterface<AccountId> for ValidatorSessionAdapter {
-	fn has_keys(who: &AccountId) -> bool {
-		pallet_session::NextKeys::<Runtime>::contains_key(who)
-	}
-
-	fn validators() -> alloc::vec::Vec<AccountId> {
-		pallet_session::Validators::<Runtime>::get()
-	}
-
-	fn current_index() -> u32 {
-		pallet_session::CurrentIndex::<Runtime>::get()
-	}
-}
-
-/// Walks a benchmark account past both validator entry gates. The keys are
-/// zero bytes since `has_keys` only tests for presence and nothing signs with
-/// them during a benchmark.
-#[cfg(feature = "runtime-benchmarks")]
-pub struct ValidatorBenchmarkHelper;
-
-#[cfg(feature = "runtime-benchmarks")]
-impl pallet_validator::BenchmarkHelper<AccountId> for ValidatorBenchmarkHelper {
-	fn make_eligible(who: &AccountId) {
-		governance::qualify_identity(who);
-		let keys = SessionKeys::decode(&mut sp_runtime::traits::TrailingZeroInput::zeroes())
-			.expect("session keys decode from zero bytes");
-		pallet_session::NextKeys::<Runtime>::insert(who, keys);
-	}
-}
-pub struct UnitIdentification;
-
-impl sp_runtime::traits::Convert<AccountId, Option<()>> for UnitIdentification {
-	fn convert(_: AccountId) -> Option<()> {
-		Some(())
-	}
-}
-
-/// `ValidatorSetWithIdentification` adapter over `pallet-session`.
-///
-/// `pallet-im-online` requires its `ValidatorSet` to also expose an
-/// `Identification` type so that offline reports can carry a per-validator
-/// payload. We do not run a separate slashing/staking subsystem yet, so the
-/// identification is a unit value.
-pub struct ValidatorIdentification;
-
-impl frame_support::traits::ValidatorSet<AccountId> for ValidatorIdentification {
-	type ValidatorId = <Session as frame_support::traits::ValidatorSet<AccountId>>::ValidatorId;
-	type ValidatorIdOf = <Session as frame_support::traits::ValidatorSet<AccountId>>::ValidatorIdOf;
-
-	fn session_index() -> sp_staking::SessionIndex {
-		<Session as frame_support::traits::ValidatorSet<AccountId>>::session_index()
-	}
-
-	fn validators() -> alloc::vec::Vec<Self::ValidatorId> {
-		<Session as frame_support::traits::ValidatorSet<AccountId>>::validators()
-	}
-}
-
-/// Identifies only sitting validators whose lock is `Active` and who are not
-/// merely waiting in `PendingValidators`.
-///
-/// A kicked or exiting validator stays in `Session::Validators` until the next
-/// rotation, even if it re-queued into `PendingValidators`. Mapping it to
-/// `None` drops it from `pallet-im-online` offline reports during that trailing
-/// session.
-pub struct ActiveValidatorIdentification;
-
-impl sp_runtime::traits::Convert<AccountId, Option<()>> for ActiveValidatorIdentification {
-	fn convert(who: AccountId) -> Option<()> {
-		let is_active = pallet_validator::ValidatorLocks::<Runtime>::get(&who)
-			.is_some_and(|info| info.status == pallet_validator::ValidatorStatus::Active);
-		if !is_active || pallet_validator::PendingValidators::<Runtime>::get().contains(&who) {
-			return None;
-		}
-		Some(())
-	}
-}
-
-impl frame_support::traits::ValidatorSetWithIdentification<AccountId> for ValidatorIdentification {
-	type Identification = ();
-	type IdentificationOf = ActiveValidatorIdentification;
-}
-
-
-parameter_types! {
-	/// Base priority for unsigned heartbeat extrinsics. Picked to be low enough
-	/// not to crowd out other unsigned traffic but high enough to land within
-	/// the session.
-	pub const ImOnlineUnsignedPriority: sp_runtime::transaction_validity::TransactionPriority =
-		sp_runtime::transaction_validity::TransactionPriority::MAX / 2;
-	/// Maximum number of `ImOnlineId` keys stored per session.
-	pub const ImOnlineMaxKeys: u32 = 1_000;
-	/// Maximum peers reported in a single heartbeat payload.
-	pub const ImOnlineMaxPeerInHeartbeats: u32 = 10_000;
-}
-
-pub struct ImOnlineOffenceReporter;
-
-impl<O>
-	sp_staking::offence::ReportOffence<AccountId, (AccountId, ()), O>
-	for ImOnlineOffenceReporter
-where
-	O: sp_staking::offence::Offence<(AccountId, ())>,
-{
-	fn report_offence(
-		_reporters: alloc::vec::Vec<AccountId>,
-		offence: O,
-	) -> Result<(), sp_staking::offence::OffenceError> {
-		for (offender, _) in offence.offenders() {
-			pallet_validator::Pallet::<Runtime>::note_offline(&offender);
-		}
-		Ok(())
-	}
-
-	fn is_known_offence(_offenders: &[(AccountId, ())], _time_slot: &O::Slot) -> bool {
-		false
-	}
-}
-
-/// Offence reporter that forwards GRANDPA equivocation reports into
-/// `pallet-validator`.
-///
-/// The `pallet-grandpa` built-in [`pallet_grandpa::EquivocationReportSystem`]
-/// expects a [`ReportOffence`] implementation keyed by the
-/// `IdentificationTuple` produced by `pallet-session/historical`, which in
-/// this runtime is `(AccountId, ())`. Upon receiving a verified offence we
-/// call [`pallet_validator::Pallet::note_equivocation`] for the offender,
-/// which switches the validator's lock to `Kicked`, records the rejoin
-/// cooldown deadline, and emits the `ValidatorKicked { Equivocation }`
-/// event. The next session boundary removes the validator from the active
-/// set via the existing session manager logic.
-pub struct GrandpaOffenceReporter;
-
-impl GrandpaOffenceReporter {
-	fn report_id<O: sp_staking::offence::Offence<(AccountId, ())>>(
-		time_slot: &O::Slot,
-		offender: &AccountId,
-	) -> crate::Hash {
-		use sp_runtime::traits::Hash as _;
-		<Runtime as frame_system::Config>::Hashing::hash_of(&(O::ID, time_slot, offender))
-	}
-}
-
-impl<O>
-	sp_staking::offence::ReportOffence<AccountId, (AccountId, ()), O>
-	for GrandpaOffenceReporter
-where
-	O: sp_staking::offence::Offence<(AccountId, ())>,
-{
-	fn report_offence(
-		_reporters: alloc::vec::Vec<AccountId>,
-		offence: O,
-	) -> Result<(), sp_staking::offence::OffenceError> {
-		let slot = offence.slot();
-		let session_index = offence.session_index();
-		let mut any_new = false;
-		for (offender, _) in offence.offenders() {
-			let report_id = Self::report_id::<O>(&slot, &offender);
-			if pallet_validator::Pallet::<Runtime>::report_equivocation(
-				report_id,
-				session_index,
-				&offender,
-			) {
-				any_new = true;
-			}
-		}
-		if any_new {
-			Ok(())
-		} else {
-			Err(sp_staking::offence::OffenceError::DuplicateReport)
-		}
-	}
-
-	fn is_known_offence(offenders: &[(AccountId, ())], time_slot: &O::Slot) -> bool {
-		!offenders.is_empty()
-			&& offenders.iter().all(|(offender, _)| {
-				pallet_validator::Pallet::<Runtime>::is_known_equivocation(
-					&Self::report_id::<O>(time_slot, offender),
-				)
-			})
-	}
-}
-
-impl pallet_im_online::Config for Runtime {
-	type AuthorityId = pallet_im_online::sr25519::AuthorityId;
-	type RuntimeEvent = RuntimeEvent;
-	type ValidatorSet = ValidatorIdentification;
-	type NextSessionRotation = PeriodicSessions<SessionPeriod, SessionOffset>;
-	type ReportUnresponsiveness = ImOnlineOffenceReporter;
-	type UnsignedPriority = ImOnlineUnsignedPriority;
-	type MaxKeys = ImOnlineMaxKeys;
-	type MaxPeerInHeartbeats = ImOnlineMaxPeerInHeartbeats;
-	type WeightInfo = crate::weights::pallet_im_online::WeightInfo<Runtime>;
 }
 
 parameter_types! {

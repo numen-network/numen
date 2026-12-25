@@ -1,0 +1,30 @@
+[settings]
+timeout = 2400
+provider = "native"
+
+[relaychain]
+chain = "integration"
+chain_spec_command = "node scenarios/05-forced-change-recovery/make-spec.js"
+chain_spec_command_is_local = true
+default_command = "../../target/release/numen"
+default_args = [
+    "-l=info,sub-libp2p=warn,libp2p_swarm=warn,grandpa=debug,grandpa-reporter=debug,runtime::scheduler=debug,pallet_grandpa=debug",
+]
+
+[[relaychain.nodes]]
+  name = "miner"
+  validator = false
+  bootnode = true
+  args = ["--miner", "5CiPPseXPECbkjWCa6MnjNokrgYjMqmKndv2rSnekmSK2DjL", "--node-miner", "1"]
+
+[[relaychain.nodes]]
+  name = "alice"
+  validator = true
+  bootnode = true
+  args = ["--alice"]
+
+[[relaychain.nodes]]
+  name = "bob"
+  validator = true
+  bootnode = true
+  args = ["--bob"]

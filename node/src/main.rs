@@ -12,6 +12,7 @@ mod mining_rpc;
 mod object_rpc;
 mod rpc;
 mod service;
+mod validator;
 
 fn main() -> sc_cli::Result<()> {
 	command::run()
