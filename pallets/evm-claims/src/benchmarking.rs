@@ -12,6 +12,17 @@ use frame_system::RawOrigin;
 use sp_core::H160;
 use sp_runtime::{traits::Bounded, transaction_validity::TransactionSource};
 
+/// Runtime setup for the fee recipients of a successful claim.
+pub trait BenchmarkConfig: Config {
+	/// Prepare the block before the first claim fee is paid.
+	fn setup_benchmark_environment();
+}
+
+#[cfg(test)]
+impl BenchmarkConfig for crate::mock::Test {
+	fn setup_benchmark_environment() {}
+}
+
 /// An old account holding funds and a nonce under `schedules` vesting
 /// schedules, each of which a claim moves on its own.
 fn legacy_with<T: Config>(schedules: u32) -> H160 {
@@ -33,12 +44,13 @@ fn legacy_with<T: Config>(schedules: u32) -> H160 {
 	address
 }
 
-#[benchmarks(where <T as frame_system::Config>::RuntimeCall: From<Call<T>>)]
+#[benchmarks(where T: BenchmarkConfig, <T as frame_system::Config>::RuntimeCall: From<Call<T>>)]
 mod benchmarks {
 	use super::*;
 
 	#[benchmark]
 	fn claim(s: Linear<0, { T::MAX_VESTING_SCHEDULES }>) {
+		T::setup_benchmark_environment();
 		let address = legacy_with::<T>(s);
 
 		#[extrinsic_call]
