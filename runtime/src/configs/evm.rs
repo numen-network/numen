@@ -35,7 +35,7 @@ parameter_types! {
 	pub MaxEthExtrinsicWeight: FixedU128 = FixedU128::from_rational(9, 10);
 	/// Splits the fee of an Ethereum transaction into gas and gas price, sized
 	/// so a native transfer stays within the 21,000 gas wallets assume for it.
-	pub const GasScale: u32 = 360_000_000;
+	pub const GasScale: u32 = 480_000_000;
 }
 
 /// Chain id EVM signatures commit to, read from [`pallet_evm_chain_id`] so that
