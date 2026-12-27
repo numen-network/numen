@@ -71,10 +71,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: alloc::borrow::Cow::Borrowed("numen-runtime"),
 	impl_name: alloc::borrow::Cow::Borrowed("numen-runtime"),
 	authoring_version: 1,
-	spec_version: 10300,
+	spec_version: 10400,
 	impl_version: 1,
 	apis: apis::RUNTIME_API_VERSIONS,
-	transaction_version: 1,
+	transaction_version: 2,
 	system_version: 1,
 };
 

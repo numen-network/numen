@@ -7619,7 +7619,7 @@ dependencies = [
 
 [[package]]
 name = "numen-runtime"
-version = "0.1.0"
+version = "1.4.0"
 dependencies = [
  "criterion",
  "cumulus-primitives-proof-size-hostfunction",
