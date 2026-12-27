@@ -522,7 +522,7 @@ fn unused_dispatch_weight_is_refunded_from_gas() {
 			vote: AccountVote::SplitAbstain { aye: 0, nay: 0, abstain: UNIT },
 		});
 		let missing_vote = RuntimeCall::ConvictionVoting(pallet_conviction_voting::Call::vote {
-			poll_index: 999,
+			poll_index: 63,
 			vote: AccountVote::SplitAbstain { aye: 0, nay: 0, abstain: UNIT },
 		});
 
@@ -535,6 +535,7 @@ fn unused_dispatch_weight_is_refunded_from_gas() {
 		let full = RuntimeCall::Utility(pallet_utility::Call::batch {
 			calls: vec![valid_vote; 10],
 		});
+		assert_eq!(interrupted.encoded_size(), full.encoded_size());
 
 		let gas_full = dry_run_result(dispatch_tx(&alith, &full, U256::zero()))
 			.expect("dry run")
