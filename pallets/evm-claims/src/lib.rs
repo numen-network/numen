@@ -16,6 +16,8 @@
 pub use pallet::*;
 
 mod benchmarking;
+#[cfg(feature = "runtime-benchmarks")]
+pub use benchmarking::BenchmarkConfig;
 #[cfg(test)]
 mod mock;
 #[cfg(test)]

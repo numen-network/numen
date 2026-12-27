@@ -22,6 +22,27 @@ use super::{
 	inherent_checks::{check_timestamp_drift, timestamp_from_inherent},
 };
 
+#[cfg(feature = "runtime-benchmarks")]
+impl pallet_transaction_payment::BenchmarkConfig for Runtime {
+	fn setup_benchmark_environment() {
+		let author: AccountId = frame_benchmarking::account("author", 0, 0);
+		System::deposit_log(sp_runtime::DigestItem::PreRuntime(
+			sp_consensus_pow::POW_ENGINE_ID,
+			author.encode(),
+		));
+		assert_eq!(crate::Authorship::author(), Some(author.clone()));
+		assert!(!System::account_exists(&author));
+		assert!(!System::account_exists(&crate::configs::ValidatorPotAccount::get()));
+	}
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+impl pallet_evm_claims::BenchmarkConfig for Runtime {
+	fn setup_benchmark_environment() {
+		<Self as pallet_transaction_payment::BenchmarkConfig>::setup_benchmark_environment();
+	}
+}
+
 decl_runtime_apis! {
 	/// Runtime API supporting node-side GRANDPA vote reporting and state-tree
 	/// challenge computation and fraud verification.
@@ -326,7 +347,6 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
 
 			impl frame_system_benchmarking::Config for Runtime {}
 			impl baseline::Config for Runtime {}
-			impl pallet_transaction_payment::BenchmarkConfig for Runtime {}
 
 			use frame_support::traits::WhitelistedStorageKeys;
 			let whitelist: Vec<TrackedStorageKey> = AllPalletsWithSystem::whitelisted_storage_keys();

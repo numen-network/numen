@@ -25,7 +25,7 @@ use numen_runtime::{
 		DealWithFees, FullnessFeeUpdate, RuntimeBlockLength, RuntimeBlockWeights,
 		ValidatorPotAccount, FEE_ANCHOR, LENGTH_FEE, MINER_FEE_SHARE, WEIGHT_FEE,
 	},
-	genesis_config_presets as presets, AccountId, Balance, Balances, Runtime, System,
+	genesis_config_presets as presets, AccountId, Authorship, Balance, Balances, Executive, Runtime, RuntimeCall, System,
 	TransactionPayment, UNIT,
 };
 use pallet_transaction_payment::{Multiplier, NextFeeMultiplier};
@@ -88,6 +88,37 @@ fn substrate_fees_split_between_the_author_and_the_validator_pot() {
 			"what the author does not keep funds the validator pot",
 		);
 		assert_eq!(Balances::total_issuance(), issuance_before, "no part of the fee burns");
+	});
+}
+
+#[test]
+fn signed_fees_create_then_credit_both_pow_recipients() {
+	new_test_ext().execute_with(|| {
+		let author = miner();
+		let pot = ValidatorPotAccount::get();
+		set_pow_author(&author);
+		assert_eq!(Authorship::author(), Some(author.clone()));
+		assert!(!System::account_exists(&author));
+		assert!(!System::account_exists(&pot));
+		let payer = Sr25519Keyring::Alice.to_account_id();
+		Balances::set_balance(&payer, CALLER_FUNDS);
+		let issuance = Balances::total_issuance();
+
+		for nonce in 0..2 {
+			let before = Balances::free_balance(&payer);
+			let miner_before = Balances::free_balance(&author);
+			let pot_before = Balances::free_balance(&pot);
+			let call = RuntimeCall::System(frame_system::Call::remark { remark: Vec::new() });
+			Executive::apply_extrinsic(common::signed_immortal(Sr25519Keyring::Alice, nonce, call))
+				.expect("valid signed transaction")
+				.expect("remark succeeds");
+			let paid = before - Balances::free_balance(&payer);
+			let kept = MINER_FEE_SHARE * paid;
+			assert!(kept > 0 && kept < paid);
+			assert_eq!(Balances::free_balance(&author), miner_before + kept);
+			assert_eq!(Balances::free_balance(&pot), pot_before + paid - kept);
+			assert_eq!(Balances::total_issuance(), issuance);
+		}
 	});
 }
 

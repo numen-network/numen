@@ -13,9 +13,9 @@ use frame_system::offchain::CreateAuthorizedTransaction;
 use numen_runtime::{
 	configs::{
 		evm::{ClaimFee, EvmChainId},
-		ValidatorPotAccount,
+		ValidatorPotAccount, MINER_FEE_SHARE,
 	},
-	AccountId, Balances, Executive, Revive, Runtime, RuntimeCall, System, TransactionPayment,
+	AccountId, Authorship, Balances, Executive, Revive, Runtime, RuntimeCall, System, TransactionPayment,
 	UncheckedExtrinsic, UNIT,
 };
 use pallet_revive::{
@@ -102,6 +102,37 @@ fn a_claim_passes_the_pool_and_pays_its_fee_from_what_it_moves() {
 		assert_eq!(System::account_nonce(&account), 7);
 		assert_eq!(Balances::total_issuance(), issuance + 1, "only the existential deposit is new");
 		assert_eq!(Balances::balance(&ValidatorPotAccount::get()), pot + fee);
+	});
+}
+
+#[test]
+fn claims_create_then_credit_both_pow_recipients() {
+	dev_ext().execute_with(|| {
+		let author = AccountId::new([0xAC; 32]);
+		let pot = ValidatorPotAccount::get();
+		System::deposit_log(sp_runtime::DigestItem::PreRuntime(
+			sp_consensus_pow::POW_ENGINE_ID,
+			author.encode(),
+		));
+		assert_eq!(Authorship::author(), Some(author.clone()));
+		assert!(!System::account_exists(&author));
+		assert!(!System::account_exists(&pot));
+		let fee = ClaimFee::get();
+		let kept = MINER_FEE_SHARE * fee;
+		assert!(kept > 0 && kept < fee);
+		for address in [H160::repeat_byte(0x42), H160::repeat_byte(0x43)] {
+			let legacy = EvmClaims::legacy_account(&address);
+			Balances::set_balance(&legacy, UNIT);
+			let miner_before = Balances::balance(&author);
+			let pot_before = Balances::balance(&pot);
+			Executive::apply_extrinsic(claim(address))
+				.expect("valid claim")
+				.expect("claim succeeds");
+			assert_eq!(Balances::balance(&legacy), 0);
+			assert_eq!(Revive::evm_balance(&address), U256::from(UNIT - fee));
+			assert_eq!(Balances::balance(&author), miner_before + kept);
+			assert_eq!(Balances::balance(&pot), pot_before + fee - kept);
+		}
 	});
 }
 
