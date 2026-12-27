@@ -77,7 +77,9 @@ fn dry_run(tx: GenericTransaction) -> U256 {
 
 /// `tx` signed by `from`, wrapped the way an RPC node submits it.
 fn eth_transact(from: &Account, mut tx: GenericTransaction) -> UncheckedExtrinsic {
-	tx.gas = Some(dry_run(tx.clone()));
+	if tx.gas.is_none() {
+		tx.gas = Some(dry_run(tx.clone()));
+	}
 	let signed = from.sign_transaction(tx.try_into_unsigned().expect("a complete transaction"));
 	let call =
 		RuntimeCall::Revive(pallet_revive::Call::eth_transact { payload: signed.signed_payload() });
@@ -145,6 +147,21 @@ fn a_native_transfer_reports_no_more_than_21000_gas() {
 		let gas = dry_run(native_transfer(&alith, baltathar(), U256::from(UNIT)));
 
 		assert!(gas <= U256::from(21_000), "a native transfer reports {gas} gas");
+	});
+}
+
+#[test]
+fn a_native_transfer_lands_with_an_explicit_21000_gas_limit() {
+	dev_ext().execute_with(|| {
+		let alith = Account::default();
+		let before = Revive::evm_balance(&baltathar());
+		let mut tx = native_transfer(&alith, baltathar(), U256::from(UNIT));
+		tx.gas = Some(U256::from(21_000));
+		assert!(dry_run(tx.clone()) <= tx.gas.unwrap());
+		Executive::apply_extrinsic(eth_transact(&alith, tx))
+			.expect("the block accepts the transfer")
+			.expect("the transfer dispatches");
+		assert_eq!(Revive::evm_balance(&baltathar()), before + U256::from(UNIT));
 	});
 }
 

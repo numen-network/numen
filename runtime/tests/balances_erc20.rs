@@ -205,7 +205,7 @@ fn total_supply_is_the_total_issuance() {
 
 /// `totalSupply()` through the runtime API behind `eth_call`, with `gas` as
 /// the caller gives it.
-fn total_supply_in_a_dry_run(gas: Option<U256>) -> EvmU256 {
+fn total_supply_in_a_dry_run(gas: Option<U256>) -> (EvmU256, U256) {
 	let tx = GenericTransaction {
 		from: Some(Account::default().address()),
 		to: Some(ADDRESS),
@@ -221,8 +221,9 @@ fn total_supply_in_a_dry_run(gas: Option<U256>) -> EvmU256 {
 	});
 	let output = <Runtime as ReviveApi<Block, AccountId, Balance, Nonce, BlockNumber, u64>>::eth_transact_versioned(input)
 		.expect("the dry run succeeds");
-	let data = TransactOutputPayloadV1::try_from(output).expect("a v1 output").transact_info.data;
-	IBalancesErc20::totalSupplyCall::abi_decode_returns(&data).expect("a supply")
+	let info = TransactOutputPayloadV1::try_from(output).expect("a v1 output").transact_info;
+	let supply = IBalancesErc20::totalSupplyCall::abi_decode_returns(&info.data).expect("a supply");
+	(supply, info.eth_gas)
 }
 
 #[test]
@@ -231,7 +232,9 @@ fn total_supply_in_a_dry_run_is_the_total_issuance() {
 		dev_ext().execute_with(|| {
 			let issuance = EvmU256::from(Balances::total_issuance());
 
-			assert_eq!(total_supply_in_a_dry_run(gas), issuance, "gas {gas:?}");
+			let (supply, used) = total_supply_in_a_dry_run(gas);
+			assert_eq!(supply, issuance, "gas {gas:?}");
+			assert!(used <= U256::from(21_000), "totalSupply reports {used} gas");
 		});
 	}
 }

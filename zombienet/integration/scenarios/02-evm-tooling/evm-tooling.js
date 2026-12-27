@@ -4,7 +4,7 @@
 // port, which hands the Ethereum namespaces to eth-rpc the way a public node
 // does.
 //   1. eth_chainId is 320262. eth_gasPrice is the fee multiplier at eth-rpc's
-//      head, floored, times the 360M gas scale.
+//      head, floored, times the 480M gas scale.
 //   2. Init code that returns a single STOP byte deploys, and the runtime code
 //      read back is 0x00.
 //   3. SS58 to EVM. Ferdie pays 10 UNIT to Alith's fallback account, the H160
@@ -41,7 +41,7 @@ const PRECOMPILE = "0x0000000000000000000000000000000000000802";
 const ABI = ["function withdraw(bytes32,uint256) returns (bool)"];
 
 const EXPECTED_CHAIN_ID = 320262n;
-const GAS_SCALE = 360_000_000n; // GasScale in runtime/src/configs/evm.rs.
+const GAS_SCALE = 480_000_000n; // GasScale in runtime/src/configs/evm.rs.
 const TRANSFER_GAS = 21_000n; // What wallets assume a plain transfer costs.
 const MULTIPLIER_ONE = 10n ** 18n; // FixedU128 accuracy.
 const UNIT = 10n ** 18n; // runtime UNIT == 1e18, EVM uses 18 decimals.
