@@ -8,6 +8,7 @@ pub mod apis;
 pub mod balances_erc20;
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarks;
+pub mod charge_payment;
 pub mod check_nonce;
 pub mod configs;
 pub mod dispatch_precompile;
@@ -25,6 +26,7 @@ use sp_runtime::{
 };
 use sp_version::RuntimeVersion;
 
+pub use configs::WeightedGrandpaSessionHandler;
 pub use frame_system::Call as SystemCall;
 pub use pallet_balances::Call as BalancesCall;
 pub use pallet_timestamp::Call as TimestampCall;
@@ -58,8 +60,7 @@ pub mod opaque {
 
 impl_opaque_keys! {
 	pub struct SessionKeys {
-		pub grandpa: Grandpa,
-		pub im_online: ImOnline,
+		pub grandpa: WeightedGrandpaSessionHandler,
 	}
 }
 
@@ -143,7 +144,7 @@ pub type TxExtension = (
 	frame_system::CheckEra<Runtime>,
 	check_nonce::CheckNonceKeepSigned<Runtime>,
 	frame_system::CheckWeight<Runtime>,
-	pallet_transaction_payment::ChargeTransactionPayment<Runtime>,
+	charge_payment::ChargeTransactionPaymentCapped<Runtime>,
 	frame_metadata_hash_extension::CheckMetadataHash<Runtime>,
 	pallet_revive::evm::tx_extension::SetOrigin<Runtime>,
 	frame_system::WeightReclaim<Runtime>,
@@ -169,7 +170,7 @@ impl pallet_revive::evm::runtime::EthExtra for EthExtraImpl {
 			frame_system::CheckEra::<Runtime>::from(generic::Era::Immortal),
 			check_nonce::CheckNonceKeepSigned::<Runtime>::from(nonce),
 			frame_system::CheckWeight::<Runtime>::new(),
-			pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(tip),
+			charge_payment::ChargeTransactionPaymentCapped::<Runtime>::from(tip),
 			frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
 			pallet_revive::evm::tx_extension::SetOrigin::<Runtime>::new_from_eth_transaction(),
 			frame_system::WeightReclaim::<Runtime>::new(),
@@ -187,7 +188,10 @@ pub type SignedPayload = generic::SignedPayload<RuntimeCall, TxExtension>;
 /// All migrations of the runtime, aside from the ones declared in the pallets.
 ///
 /// This can be a tuple of types, each implementing `OnRuntimeUpgrade`.
-type Migrations = migrations::BurnGenesisTreasuryAndSetBurnUntil;
+type Migrations = (
+	migrations::BurnGenesisTreasuryAndSetBurnUntil,
+	migrations::MigrateValidatorEscrowAndRemoveImOnline,
+);
 
 /// Executive: handles dispatch to the various modules.
 pub type Executive = frame_executive::Executive<
@@ -263,8 +267,7 @@ mod runtime {
 	#[runtime::pallet_index(13)]
 	pub type Validator = pallet_validator;
 
-	#[runtime::pallet_index(14)]
-	pub type ImOnline = pallet_im_online;
+	// Pallet index 14 reserved after removing pallet-im-online.
 
 	#[runtime::pallet_index(15)]
 	pub type Session = pallet_session;
@@ -326,8 +329,9 @@ mod runtime {
 	pub type Prime = pallet_prime;
 }
 
-// Offchain workers submit pallet-im-online heartbeats as authorized
-// transactions and pallet-grandpa equivocation reports as bare extrinsics.
+// Offchain and client services submit pallet-grandpa equivocation reports and
+// pallet-validator consensus evidence as bare extrinsics, while pallet-evm-claims
+// uses authorized transactions.
 impl<LocalCall> frame_system::offchain::CreateTransactionBase<LocalCall> for Runtime where RuntimeCall: From<LocalCall>,
 {
 	type Extrinsic = UncheckedExtrinsic;
@@ -362,7 +366,7 @@ impl<LocalCall> frame_system::offchain::CreateAuthorizedTransaction<LocalCall> f
 			frame_system::CheckEra::<Runtime>::from(generic::Era::Immortal),
 			check_nonce::CheckNonceKeepSigned::<Runtime>::from(0),
 			frame_system::CheckWeight::<Runtime>::new(),
-			pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(0),
+			charge_payment::ChargeTransactionPaymentCapped::<Runtime>::from(0),
 			frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
 			pallet_revive::evm::tx_extension::SetOrigin::<Runtime>::default(),
 			frame_system::WeightReclaim::<Runtime>::new(),

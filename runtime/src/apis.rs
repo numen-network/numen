@@ -5,7 +5,7 @@ use frame_support::{
 	genesis_builder_helper::{build_state, get_preset},
 	weights::Weight,
 };
-use sp_api::impl_runtime_apis;
+use sp_api::{decl_runtime_apis, impl_runtime_apis};
 use sp_core::{crypto::KeyTypeId, OpaqueMetadata, U256};
 use sp_runtime::{
 	traits::Block as BlockT,
@@ -16,11 +16,114 @@ use sp_version::RuntimeVersion;
 
 // Local module imports
 use super::{
-	AccountId, Balance, Block, BlockNumber, Executive, Grandpa, Historical, InherentDataExt,
-	Nonce, Runtime, RuntimeCall, RuntimeGenesisConfig, SessionKeys, System, TransactionPayment,
-	VERSION,
+	AccountId, Balance, Block, BlockNumber, Executive, Grandpa, Header, InherentDataExt, Nonce,
+	Runtime, RuntimeCall, RuntimeGenesisConfig, Session, SessionKeys, System, TransactionPayment,
+	Validator, VERSION,
 	inherent_checks::{check_timestamp_drift, timestamp_from_inherent},
 };
+
+decl_runtime_apis! {
+	/// Runtime API supporting node-side GRANDPA vote reporting and state-tree
+	/// challenge computation and fraud verification.
+	pub trait ValidatorQualityApi {
+		/// Return consolidated on-chain validator quality and GRANDPA anchoring status.
+		fn quality_status() -> pallet_validator::QualityStatus<BlockNumber>;
+
+		/// Return every sitting validator state-challenge slot scheduled at `block_number`.
+		fn challenges_at_block(
+			block_number: BlockNumber,
+		) -> Vec<pallet_validator::StateChallengeSlot<AccountId>>;
+
+		/// Return every unchallenged state proof still inside the dispute window at the next block.
+		fn unchallenged_state_proofs(
+		) -> Vec<pallet_validator::UnchallengedStateProof<AccountId, BlockNumber>>;
+
+		/// Return `Some(challenged)` when a state proof record exists for
+		/// `(session_index, slot, who)`, or `None` when absent on this fork.
+		fn state_proof_status(session_index: u32, slot: u8, who: AccountId) -> Option<bool>;
+
+		/// Return the validator protocol bounds at the queried block.
+		fn protocol_limits() -> pallet_validator::ProtocolLimits<BlockNumber>;
+
+		/// Classify a precommit using the session at the queried block.
+		fn classify_grandpa_vote(
+			vote: pallet_validator::GrandpaVoteInput<BlockNumber>,
+			id: sp_consensus_grandpa::AuthorityId,
+		) -> pallet_validator::GrandpaVoteEligibility;
+
+		/// Classify a prevote for inclusion in the child of the queried parent.
+		fn classify_stall_prevote(
+			parent_hash: sp_core::H256,
+			prevote: pallet_validator::StallPrevoteInput<BlockNumber>,
+			id: sp_consensus_grandpa::AuthorityId,
+		) -> pallet_validator::StallPrevoteEligibility<BlockNumber>;
+
+		/// Return candidate `(AuthorityId, weight)` lists for `set_id` at `target_number`
+		/// in priority order across live and unsettled forced-window authority sets.
+		fn grandpa_set_authorities(
+			set_id: sp_consensus_grandpa::SetId,
+			target_number: BlockNumber,
+		) -> Vec<sp_consensus_grandpa::AuthorityList>;
+
+		/// Whether a commit for `set_id` at `target_number` advances the enacted GRANDPA
+		/// authority set ID above anchored finality.
+		fn has_unanchored_set_transition(
+			set_id: sp_consensus_grandpa::SetId,
+			target_number: BlockNumber,
+		) -> bool;
+
+		/// Return the queried block's timestamp in milliseconds since Unix epoch.
+		fn block_timestamp() -> u64;
+
+		/// Simulate next-block initialization on top of `parent_hash` and classify
+		/// whether `commit` is `Urgent`, `Periodic`, `NotYet`, or `Invalid` as an inherent.
+		fn classify_commit_inherent(
+			parent_hash: sp_core::H256,
+			set_id: sp_consensus_grandpa::SetId,
+			round: u64,
+			commit: pallet_validator::GrandpaCommit<Header>,
+			votes_ancestries: Vec<Header>,
+		) -> pallet_validator::CommitInherentStatus;
+	}
+}
+
+fn classify_commit_at_next_block(
+	parent_hash: sp_core::H256,
+	set_id: sp_consensus_grandpa::SetId,
+	round: u64,
+	commit: pallet_validator::GrandpaCommit<Header>,
+	votes_ancestries: Vec<Header>,
+) -> pallet_validator::CommitInherentStatus {
+	use frame_support::traits::Hooks as _;
+	use pallet_session::ShouldEndSession as _;
+	use sp_runtime::TransactionOutcome;
+
+	let Some(next_block) = System::block_number().checked_add(1) else {
+		return pallet_validator::CommitInherentStatus::Invalid;
+	};
+
+	frame_support::storage::with_transaction(
+		|| -> TransactionOutcome<
+			Result<pallet_validator::CommitInherentStatus, sp_runtime::DispatchError>,
+		> {
+			System::initialize(&next_block, &parent_hash, &Default::default());
+			let _ = Validator::on_initialize(next_block);
+			if <Runtime as pallet_session::Config>::ShouldEndSession::should_end_session(
+				next_block,
+			) {
+				let _ = Session::on_initialize(next_block);
+			}
+			let status = Validator::classify_anchor_inherent(
+				set_id,
+				round,
+				&commit.0,
+				&votes_ancestries,
+			);
+			TransactionOutcome::Rollback(Ok(status))
+		},
+	)
+	.unwrap_or(pallet_validator::CommitInherentStatus::Invalid)
+}
 
 pallet_revive::impl_runtime_apis_plus_revive_traits!(
 	Runtime,
@@ -310,12 +413,11 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
 		}
 
 		fn generate_key_ownership_proof(
-			_set_id: sp_consensus_grandpa::SetId,
+			set_id: sp_consensus_grandpa::SetId,
 			authority_id: sp_consensus_grandpa::AuthorityId,
 		) -> Option<sp_consensus_grandpa::OpaqueKeyOwnershipProof> {
 			use codec::Encode;
-			use frame_support::traits::KeyOwnerProofSystem;
-			Historical::prove((sp_consensus_grandpa::KEY_TYPE, authority_id))
+			crate::configs::GrandpaSetEquivocationSystem::prove_for_set(set_id, &authority_id)
 				.map(|p| p.encode())
 				.map(sp_consensus_grandpa::OpaqueKeyOwnershipProof::new)
 		}
@@ -332,6 +434,74 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
 
 		fn preset_names() -> Vec<sp_genesis_builder::PresetId> {
 			crate::genesis_config_presets::preset_names()
+		}
+	}
+
+	impl self::ValidatorQualityApi<Block> for Runtime {
+		fn quality_status() -> pallet_validator::QualityStatus<BlockNumber> {
+			Validator::quality_status()
+		}
+
+		fn challenges_at_block(
+			block_number: BlockNumber,
+		) -> Vec<pallet_validator::StateChallengeSlot<AccountId>> {
+			Validator::challenges_at_block(block_number)
+		}
+
+		fn unchallenged_state_proofs(
+		) -> Vec<pallet_validator::UnchallengedStateProof<AccountId, BlockNumber>> {
+			Validator::unchallenged_state_proofs()
+		}
+
+		fn state_proof_status(session_index: u32, slot: u8, who: AccountId) -> Option<bool> {
+			Validator::state_proof_status(session_index, slot, &who)
+		}
+
+		fn protocol_limits() -> pallet_validator::ProtocolLimits<BlockNumber> {
+			Validator::protocol_limits()
+		}
+
+		fn classify_grandpa_vote(
+			vote: pallet_validator::GrandpaVoteInput<BlockNumber>,
+			id: sp_consensus_grandpa::AuthorityId,
+		) -> pallet_validator::GrandpaVoteEligibility {
+			Validator::classify_grandpa_vote(&vote, &id)
+		}
+
+		fn classify_stall_prevote(
+			parent_hash: sp_core::H256,
+			prevote: pallet_validator::StallPrevoteInput<BlockNumber>,
+			id: sp_consensus_grandpa::AuthorityId,
+		) -> pallet_validator::StallPrevoteEligibility<BlockNumber> {
+			Validator::classify_stall_prevote(parent_hash, &prevote, &id)
+		}
+
+		fn grandpa_set_authorities(
+			set_id: sp_consensus_grandpa::SetId,
+			target_number: BlockNumber,
+		) -> Vec<sp_consensus_grandpa::AuthorityList> {
+			Validator::grandpa_set_authorities(set_id, target_number)
+		}
+
+		fn has_unanchored_set_transition(
+			set_id: sp_consensus_grandpa::SetId,
+			target_number: BlockNumber,
+		) -> bool {
+			Validator::has_unanchored_set_transition(set_id, target_number)
+		}
+
+		fn block_timestamp() -> u64 {
+			pallet_timestamp::Now::<Runtime>::get()
+		}
+
+		fn classify_commit_inherent(
+			parent_hash: sp_core::H256,
+			set_id: sp_consensus_grandpa::SetId,
+			round: u64,
+			commit: pallet_validator::GrandpaCommit<Header>,
+			votes_ancestries: Vec<Header>,
+		) -> pallet_validator::CommitInherentStatus {
+			classify_commit_at_next_block(parent_hash, set_id, round, commit, votes_ancestries)
 		}
 	}
 );

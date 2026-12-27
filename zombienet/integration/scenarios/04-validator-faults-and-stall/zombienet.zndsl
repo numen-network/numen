@@ -1,0 +1,20 @@
+Description: State-proof fraud auto-slashing, weighted stall prevotes, and recovery.
+Network: ./zombienet-validator-quality.toml
+Creds: /tmp/zn-creds.cfg
+
+miner: is up
+alice: is up
+bob: is up
+charlie: is up
+dave: is up
+eve: is up
+
+alice: js-script ./prepare-and-fraud-slash.js return is 1 within 1500 seconds
+
+charlie: pause
+
+alice: js-script ./verify-stall-and-prevotes.js return is 1 within 1350 seconds
+
+charlie: resume
+
+alice: js-script ./verify-stall-recovery.js return is 1 within 600 seconds

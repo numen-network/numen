@@ -61,4 +61,4 @@ jobs:
       - name: Run scenario
         working-directory: zombienet/integration
         run: zombienet -p native test ${{ matrix.scenario }}
-        timeout-minutes: 40
+        timeout-minutes: 75

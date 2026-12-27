@@ -26,5 +26,5 @@
 | `A-rpc`             | Any RPC API                                                                                   |
 | `A-runtime`         | Runtime wiring no other area owns, such as metadata, weights, chain specs and genesis presets |
 | `A-test`            | Test cases, bench                                                                             |
-| `A-validator`       | Validator system, session, im-online, equivocation                                            |
+| `A-validator`       | Validator system, session, equivocation                                                       |
 | `A-zombienet_tests` | Zombienet test cases                                                                          |

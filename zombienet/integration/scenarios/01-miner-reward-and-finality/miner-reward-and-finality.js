@@ -50,7 +50,6 @@ function buildWatch(names, keyring) {
             address: kp.address,
             addressHex: addressHex(kp.address),
             blocks: 0,
-            sessionPayout: 0n,
         };
     }
     const byHex = Object.fromEntries(
@@ -59,7 +58,7 @@ function buildWatch(names, keyring) {
     return { watch, byHex };
 }
 
-async function snapshotBalances(alice, watch, rewardPot, height) {
+async function snapshotBalances(alice, watch, rewardPot, treasuryAccount, height) {
     const hash0 = await alice.rpc.chain.getBlockHash(0);
     const hashN = await alice.rpc.chain.getBlockHash(height);
     const apiAt0 = await alice.at(hash0);
@@ -71,11 +70,22 @@ async function snapshotBalances(alice, watch, rewardPot, height) {
     }
     const potInit = (await apiAt0.query.system.account(rewardPot)).data.free.toBigInt();
     const potFinal = (await apiAtN.query.system.account(rewardPot)).data.free.toBigInt();
+    const treasuryInit = (await apiAt0.query.system.account(treasuryAccount)).data.free.toBigInt();
+    const treasuryFinal = (await apiAtN.query.system.account(treasuryAccount)).data.free.toBigInt();
     console.log("📜", `  pot      init@#0=${potInit} final@#${height}=${potFinal}`);
-    return { init: potInit, final: potFinal, paidOut: 0n };
+    console.log("📜", `  treasury init@#0=${treasuryInit} final@#${height}=${treasuryFinal}`);
+    return {
+        potInit,
+        potFinal,
+        treasuryInit,
+        treasuryFinal,
+        flushedToTreasury: 0n,
+        unallocatedEventTotal: 0n,
+        unallocatedEvents: 0,
+    };
 }
 
-async function countAuthoredBlocks(alice, watch, byHex, rewardPotHex, potStats, height) {
+async function countAuthoredBlocks(alice, watch, byHex, rewardPotHex, treasuryHex, potStats, height) {
     let watched = 0;
     let unwatched = 0;
     for (let h = 1; h <= height; h += 1) {
@@ -87,11 +97,17 @@ async function countAuthoredBlocks(alice, watch, byHex, rewardPotHex, potStats, 
             if (event.section === "balances" && event.method === "Transfer") {
                 const [from, to, amount] = event.data;
                 if (addressHex(from.toString()) === rewardPotHex) {
-                    const payout = amount.toBigInt();
-                    potStats.paidOut += payout;
-                    const recipient = byHex[addressHex(to.toString())];
-                    if (recipient) watch[recipient].sessionPayout += payout;
+                    const toHex = addressHex(to.toString());
+                    if (toHex !== treasuryHex) {
+                        throw new Error(`unexpected RewardPot transfer to non-treasury recipient ${to.toString()} at #${h}`);
+                    }
+                    potStats.flushedToTreasury += amount.toBigInt();
                 }
+            } else if (event.section === "validator" && event.method === "UnallocatedRewardsToTreasury") {
+                potStats.unallocatedEvents += 1;
+                potStats.unallocatedEventTotal += event.data[1].toBigInt();
+            } else if (event.section === "validator" && event.method === "SessionRewardsDistributed") {
+                throw new Error(`unexpected SessionRewardsDistributed at #${h} while genesis validator holds zero escrowed bond`);
             }
         }
         const authorHex = powAuthorHexFromHeader(header);
@@ -112,19 +128,31 @@ async function countAuthoredBlocks(alice, watch, byHex, rewardPotHex, potStats, 
 function assertRewards(watch, minerReward, potStats, potReward, height) {
     for (const [name, v] of Object.entries(watch)) {
         const delta = v.final - v.init;
-        const expected = BigInt(v.blocks) * minerReward + v.sessionPayout;
+        const expected = BigInt(v.blocks) * minerReward;
         const tag = delta === expected ? "ok" : "MISMATCH";
-        console.log("📜", `  ${name.padEnd(8)} blocks=${v.blocks} session=${v.sessionPayout} delta=${delta} expected=${expected}  [${tag}]`);
-        if (delta !== expected) throw new Error(`miner reward reconciliation failed`);
+        console.log("📜", `  ${name.padEnd(8)} blocks=${v.blocks} delta=${delta} expected=${expected}  [${tag}]`);
+        if (delta !== expected) throw new Error(`miner reward reconciliation failed for ${name}`);
     }
-    if (potStats.paidOut <= 0n) {
-        throw new Error(`expected at least one session payout from validator pot`);
+    if (potStats.unallocatedEvents < 1 || potStats.flushedToTreasury <= 0n) {
+        throw new Error(
+            `expected UnallocatedRewardsToTreasury flush from zero-bond genesis session (events=${potStats.unallocatedEvents}, flushed=${potStats.flushedToTreasury})`,
+        );
     }
-    const potDelta = potStats.final - potStats.init;
-    const potExpected = BigInt(height) * potReward - potStats.paidOut;
+    if (potStats.unallocatedEventTotal !== potStats.flushedToTreasury) {
+        throw new Error(
+            `UnallocatedRewardsToTreasury total ${potStats.unallocatedEventTotal} diverged from RewardPot transfers ${potStats.flushedToTreasury}`,
+        );
+    }
+    const potDelta = potStats.potFinal - potStats.potInit;
+    const potExpected = BigInt(height) * potReward - potStats.flushedToTreasury;
     const potTag = potDelta === potExpected ? "ok" : "MISMATCH";
-    console.log("📜", `  pot      paidOut=${potStats.paidOut} delta=${potDelta} expected=${potExpected}  [${potTag}]`);
+    console.log("📜", `  pot      flushedToTreasury=${potStats.flushedToTreasury} delta=${potDelta} expected=${potExpected}  [${potTag}]`);
     if (potDelta !== potExpected) throw new Error(`validator pot reconciliation failed`);
+
+    const treasuryDelta = potStats.treasuryFinal - potStats.treasuryInit;
+    const treasuryTag = treasuryDelta === potStats.flushedToTreasury ? "ok" : "MISMATCH";
+    console.log("📜", `  treasury delta=${treasuryDelta} expected=${potStats.flushedToTreasury}  [${treasuryTag}]`);
+    if (treasuryDelta !== potStats.flushedToTreasury) throw new Error(`treasury flush reconciliation failed`);
 }
 
 async function run(_zombie, networkInfo, args) {
@@ -156,17 +184,20 @@ async function run(_zombie, networkInfo, args) {
 
         // Gross reward halves every HalvingInterval blocks. Integration runs
         // stay far below the first boundary and split each block half to the
-        // miner and half to the validator pot.
+        // miner and half to the validator pot, while genesis validators carry
+        // zero escrowed bond so session end flushes the pot to Treasury.
         const grossReward = alice.consts.blockReward.initialReward.toBigInt();
         const minerReward = grossReward / 2n;
         const potReward = grossReward - minerReward;
         const rewardPot = alice.consts.validator.rewardPot.toString();
         const rewardPotHex = addressHex(rewardPot);
+        const treasuryAccount = alice.consts.validator.treasuryAccount.toString();
+        const treasuryHex = addressHex(treasuryAccount);
         console.log("📜", `  gross/block=${grossReward} miner/block=${minerReward} pot/block=${potReward}`);
 
         const { watch, byHex } = buildWatch(names, keyring);
-        const potStats = await snapshotBalances(alice, watch, rewardPot, height);
-        await countAuthoredBlocks(alice, watch, byHex, rewardPotHex, potStats, height);
+        const potStats = await snapshotBalances(alice, watch, rewardPot, treasuryAccount, height);
+        await countAuthoredBlocks(alice, watch, byHex, rewardPotHex, treasuryHex, potStats, height);
         assertRewards(watch, minerReward, potStats, potReward, height);
 
         return 1;

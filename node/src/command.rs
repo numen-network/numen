@@ -210,8 +210,22 @@ pub fn run() -> sc_cli::Result<()> {
 			let mining = miner_account.map(|miner| service::MiningConfig { miner, node_miner });
 			let eth_rpc = cli.eth_rpc.clone();
 
+			let is_single_state_pool = matches!(
+				cli.run.pool_config.pool_type,
+				sc_cli::TransactionPoolType::SingleState
+			);
 			let runner = cli.create_runner(&cli.run)?;
 			runner.run_node_until_exit(|config| async move {
+				if is_single_state_pool {
+					if config.role.is_authority() || mining.is_some() {
+						return Err(sc_cli::Error::Input(
+							"--pool-type single-state is unsupported for validators and miners; use fork-aware".into(),
+						));
+					}
+					log::warn!(
+						"Running with --pool-type single-state; authoring and validator nodes require fork-aware"
+					);
+				}
 				match config.network.network_backend {
 					sc_network::config::NetworkBackendType::Libp2p => service::new_full::<
 						sc_network::NetworkWorker<

@@ -1,0 +1,19 @@
+Description: Consecutive forced GRANDPA changes across an unsettled rotation.
+Network: ./scenarios/05-forced-change-recovery/zombienet.toml
+Creds: /tmp/zn-creds.cfg
+
+miner: is up
+alice: is up
+bob: is up
+
+miner: js-script ./wait-initial-finality.js return is 1 within 300 seconds
+
+bob: pause
+
+miner: js-script ./trigger-and-verify-rollback.js return is 1 within 1350 seconds
+
+miner: js-script ./verify-forced-recovery.js return is 1 within 600 seconds
+
+bob: resume
+
+bob: js-script ./verify-bob-catchup.js return is 1 within 300 seconds
