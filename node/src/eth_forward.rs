@@ -312,7 +312,6 @@ impl EthForward {
 		};
 		if filter.contains_key("blockHash") {
 			return match self.revive.call(METHOD, &params).await {
-				Ok(Value::Array(logs)) if logs.is_empty() => past(frontier, METHOD, params).await,
 				Err(ClientError::Call(_)) => past(frontier, METHOD, params).await,
 				answer => answer,
 			};
@@ -452,6 +451,9 @@ mod tests {
 
 	/// The hash only the Frontier history knows.
 	const OLD_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+	const EMPTY_HASH: &str = "0x2222222222222222222222222222222222222222222222222222222222222222";
+	const UNKNOWN_HASH: &str = "0x3333333333333333333333333333333333333333333333333333333333333333";
+	const LOG_HASH: &str = "0x4444444444444444444444444444444444444444444444444444444444444444";
 
 	/// The transaction position the Frontier history has nothing at.
 	const OUT_OF_BOUNDS: &str = "0x9";
@@ -474,6 +476,12 @@ mod tests {
 
 	impl History for FakeHistory {
 		fn call(&self, method: &str, params: &[Value]) -> Result<Value, ErrorObjectOwned> {
+			if method == "eth_getLogs" && let Some(hash) = params[0].get("blockHash") {
+				if hash == OLD_HASH {
+					return Ok(json!([{ "blockHash": OLD_HASH }]));
+				}
+				return Err(ErrorObjectOwned::owned(-32000, "unknown block", None::<()>));
+			}
 			if method == "eth_getTransactionByBlockNumberAndIndex" && params.get(1) == Some(&json!(OUT_OF_BOUNDS)) {
 				return Err(ErrorObjectOwned::owned(INTERNAL_ERROR_CODE, "9 is out of bounds", None::<()>));
 			}
@@ -481,8 +489,7 @@ mod tests {
 		}
 	}
 
-	/// An eth-rpc that knows every hash but [`OLD_HASH`]. Its subscriptions send
-	/// two heads and stay open until the subscriber leaves.
+	/// Its subscriptions send two heads and stay open until the subscriber leaves.
 	async fn eth_rpc(max_connections: u32) -> (String, ServerHandle) {
 		serve("127.0.0.1:0", max_connections).await
 	}
@@ -493,6 +500,13 @@ mod tests {
 			module
 				.register_method(method, move |params, _, _| {
 					let params: Vec<Value> = params.parse().unwrap_or_default();
+					if method == "eth_getLogs" && let Some(hash) = params[0].get("blockHash") {
+						return match hash.as_str() {
+							Some(LOG_HASH) if params[0].get("address").is_none() => Ok(json!([{ "blockHash": LOG_HASH }])),
+							Some(EMPTY_HASH | LOG_HASH) => Ok(json!([])),
+							_ => Err(ErrorObjectOwned::owned(-32000, "Failed to filter logs: unknown block", None::<()>)),
+						};
+					}
 					if serde_json::to_string(&params).unwrap().contains(OLD_HASH) {
 						return match route {
 							Route::Hash => Ok(Value::Null),
@@ -615,6 +629,44 @@ mod tests {
 			answered_by(&setup, "eth_getBalance", json!(["0x00", { "blockHash": OLD_HASH }])).await,
 			"frontier",
 		);
+	}
+
+	#[tokio::test]
+	async fn logs_by_hash_are_empty_for_a_known_revive_block_without_logs() {
+		let setup = setup(switched(), true).await;
+		let params = array(&[json!({ "blockHash": EMPTY_HASH })]);
+		let logs: Value = setup.module.call("eth_getLogs", params).await.unwrap();
+		assert_eq!(logs, json!([]));
+	}
+
+	#[tokio::test]
+	async fn logs_by_hash_respect_the_address_filter_on_a_revive_block() {
+		let setup = setup(switched(), true).await;
+		let all = array(&[json!({ "blockHash": LOG_HASH })]);
+		let logs: Value = setup.module.call("eth_getLogs", all).await.unwrap();
+		assert_eq!(logs, json!([{ "blockHash": LOG_HASH }]));
+
+		let address = "0x0000000000000000000000000000000000000001";
+		let filtered = array(&[json!({ "blockHash": LOG_HASH, "address": address })]);
+		let logs: Value = setup.module.call("eth_getLogs", filtered).await.unwrap();
+		assert_eq!(logs, json!([]));
+	}
+
+	#[tokio::test]
+	async fn logs_by_hash_find_a_block_known_only_to_frontier() {
+		let setup = setup(switched(), true).await;
+		let params = array(&[json!({ "blockHash": OLD_HASH })]);
+		let logs: Value = setup.module.call("eth_getLogs", params).await.unwrap();
+		assert_eq!(logs, json!([{ "blockHash": OLD_HASH }]));
+	}
+
+	#[tokio::test]
+	async fn logs_by_hash_reject_an_unknown_block() {
+		let setup = setup(switched(), true).await;
+		let params = array(&[json!({ "blockHash": UNKNOWN_HASH })]);
+		let error = setup.module.call::<_, Value>("eth_getLogs", params).await.unwrap_err();
+		let MethodsError::JsonRpc(error) = error else { panic!("a call error, got {error:?}") };
+		assert_eq!((error.code(), error.message()), (-32000, "unknown block"));
 	}
 
 	/// The Frontier logs end right before the switch and eth-rpc's start at it,
