@@ -296,7 +296,6 @@ pub mod pallet {
 		type RewardPot: Get<Self::AccountId>;
 
 		/// Treasury account receiving slashed bonds and unallocated session rewards.
-		#[pallet::constant]
 		type TreasuryAccount: Get<Self::AccountId>;
 
 		/// Minimum bond required to join and earn session rewards.
