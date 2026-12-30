@@ -1,10 +1,8 @@
-//! Governance brakes wiring. Referenda cancel and kill answer to the prime key
-//! and to a track apiece, while the treasury reject origin stays prime alone.
-//! Root is locked out of all of them.
+//! Referendum cancellation and termination use separate tracks. Root handles treasury and bounty rejections.
 
 mod common;
 
-use common::new_test_ext;
+use common::{grant_qualified_identity, new_test_ext};
 use frame_support::{
 	assert_noop, assert_ok,
 	traits::{schedule::DispatchTime, tokens::fungible::Mutate, OriginTrait, StorePreimage},
@@ -12,7 +10,7 @@ use frame_support::{
 use numen_runtime::{
 	configs::{self, governance::pallet_custom_origins},
 	AccountId, Balance, Balances, Bounties, Preimage, Referenda, Runtime, RuntimeCall,
-	RuntimeOrigin, System, UNIT,
+	RuntimeOrigin, System, Treasury, UNIT,
 };
 use pallet_referenda::{ReferendumInfo, ReferendumInfoFor};
 use sp_keyring::Sr25519Keyring;
@@ -20,12 +18,8 @@ use sp_runtime::DispatchError;
 
 const FUNDS: Balance = 10_000 * UNIT;
 
-fn prime() -> AccountId {
-	Sr25519Keyring::Ferdie.to_account_id()
-}
-
 fn install_prime() -> AccountId {
-	let key = prime();
+	let key = Sr25519Keyring::Ferdie.to_account_id();
 	pallet_prime::Key::<Runtime>::put(&key);
 	key
 }
@@ -37,25 +31,9 @@ fn assert_ongoing(index: u32) {
 	);
 }
 
-/// Submit a small track referendum with its decision deposit placed, returning
-/// its index. Both deposits stay reserved on the submitter. A qualified
-/// identity goes straight into storage since submission is gated on one and
-/// the gate has its own coverage.
 fn ongoing_referendum(submitter: &AccountId) -> u32 {
 	Balances::set_balance(submitter, FUNDS);
-	pallet_identity::IdentityOf::<Runtime>::insert(
-		submitter,
-		pallet_identity::Registration {
-			judgements: vec![(0, pallet_identity::Judgement::Reasonable)]
-				.try_into()
-				.expect("one judgement fits the bound"),
-			deposit: 0,
-			info: numen_runtime::identity_info::IdentityInfo {
-				x: b"submitter".to_vec().try_into().expect("the handle fits the field bound"),
-				..Default::default()
-			},
-		},
-	);
+	grant_qualified_identity(submitter);
 	let index = pallet_referenda::ReferendumCount::<Runtime>::get();
 	let proposal = <Preimage as StorePreimage>::bound(RuntimeCall::System(
 		frame_system::Call::remark { remark: b"spend".to_vec() },
@@ -88,13 +66,13 @@ fn proposed_bounty(proposer: &AccountId) -> (u32, Balance) {
 }
 
 #[test]
-fn prime_cancels_referendum_and_deposits_stay_refundable() {
+fn canceller_track_cancels_referendum() {
 	new_test_ext().execute_with(|| {
-		let key = install_prime();
 		let submitter = Sr25519Keyring::Alice.to_account_id();
 		let index = ongoing_referendum(&submitter);
 
-		assert_ok!(Referenda::cancel(RuntimeOrigin::signed(key), index));
+		let origin = RuntimeOrigin::from(pallet_custom_origins::Origin::ReferendumCanceller);
+		assert_ok!(Referenda::cancel(origin, index));
 
 		assert!(matches!(
 			ReferendumInfoFor::<Runtime>::get(index),
@@ -118,16 +96,16 @@ fn prime_cancels_referendum_and_deposits_stay_refundable() {
 }
 
 #[test]
-fn prime_kills_referendum_and_slashes_both_deposits() {
+fn killer_track_kills_referendum_and_slashes_both_deposits() {
 	new_test_ext().execute_with(|| {
-		let key = install_prime();
 		let submitter = Sr25519Keyring::Alice.to_account_id();
 		let treasury = configs::TreasuryAccount::get();
 		let index = ongoing_referendum(&submitter);
 		let deposits = Balances::reserved_balance(&submitter);
 		assert!(deposits > 0);
 
-		assert_ok!(Referenda::kill(RuntimeOrigin::signed(key), index));
+		let origin = RuntimeOrigin::from(pallet_custom_origins::Origin::ReferendumKiller);
+		assert_ok!(Referenda::kill(origin, index));
 
 		assert!(matches!(
 			ReferendumInfoFor::<Runtime>::get(index),
@@ -148,9 +126,9 @@ fn prime_kills_referendum_and_slashes_both_deposits() {
 }
 
 #[test]
-fn cancel_referendum_rejects_outsiders_and_root() {
+fn cancel_referendum_rejects_signatures_and_root() {
 	new_test_ext().execute_with(|| {
-		install_prime();
+		let key = install_prime();
 		let submitter = Sr25519Keyring::Alice.to_account_id();
 		let index = ongoing_referendum(&submitter);
 		let outsider = Sr25519Keyring::Bob.to_account_id();
@@ -159,6 +137,7 @@ fn cancel_referendum_rejects_outsiders_and_root() {
 			Referenda::cancel(RuntimeOrigin::signed(outsider), index),
 			DispatchError::BadOrigin,
 		);
+		assert_noop!(Referenda::cancel(RuntimeOrigin::signed(key), index), DispatchError::BadOrigin);
 		assert_noop!(Referenda::cancel(RuntimeOrigin::root(), index), DispatchError::BadOrigin);
 
 		assert_ongoing(index);
@@ -166,9 +145,9 @@ fn cancel_referendum_rejects_outsiders_and_root() {
 }
 
 #[test]
-fn kill_referendum_rejects_outsiders_and_root() {
+fn kill_referendum_rejects_signatures_and_root() {
 	new_test_ext().execute_with(|| {
-		install_prime();
+		let key = install_prime();
 		let submitter = Sr25519Keyring::Alice.to_account_id();
 		let index = ongoing_referendum(&submitter);
 		let outsider = Sr25519Keyring::Bob.to_account_id();
@@ -177,6 +156,7 @@ fn kill_referendum_rejects_outsiders_and_root() {
 			Referenda::kill(RuntimeOrigin::signed(outsider), index),
 			DispatchError::BadOrigin,
 		);
+		assert_noop!(Referenda::kill(RuntimeOrigin::signed(key), index), DispatchError::BadOrigin);
 		assert_noop!(Referenda::kill(RuntimeOrigin::root(), index), DispatchError::BadOrigin);
 
 		assert_ongoing(index);
@@ -184,15 +164,14 @@ fn kill_referendum_rejects_outsiders_and_root() {
 }
 
 #[test]
-fn prime_closes_proposed_bounty_and_slashes_bond() {
+fn root_closes_proposed_bounty_and_slashes_bond() {
 	new_test_ext().execute_with(|| {
-		let key = install_prime();
 		let proposer = Sr25519Keyring::Alice.to_account_id();
 		let treasury = configs::TreasuryAccount::get();
 		let (id, bond) = proposed_bounty(&proposer);
 		assert!(bond > 0);
 
-		assert_ok!(Bounties::close_bounty(RuntimeOrigin::signed(key), id));
+		assert_ok!(Bounties::close_bounty(RuntimeOrigin::root(), id));
 
 		assert!(
 			pallet_bounties::Bounties::<Runtime>::get(id).is_none(),
@@ -214,9 +193,9 @@ fn prime_closes_proposed_bounty_and_slashes_bond() {
 }
 
 #[test]
-fn close_bounty_rejects_non_prime_origins() {
+fn close_bounty_rejects_signatures() {
 	new_test_ext().execute_with(|| {
-		install_prime();
+		let key = install_prime();
 		let proposer = Sr25519Keyring::Alice.to_account_id();
 		let (id, _) = proposed_bounty(&proposer);
 		let outsider = Sr25519Keyring::Bob.to_account_id();
@@ -225,53 +204,12 @@ fn close_bounty_rejects_non_prime_origins() {
 			Bounties::close_bounty(RuntimeOrigin::signed(outsider), id),
 			DispatchError::BadOrigin,
 		);
-		assert_noop!(Bounties::close_bounty(RuntimeOrigin::root(), id), DispatchError::BadOrigin);
+		assert_noop!(Bounties::close_bounty(RuntimeOrigin::signed(key), id), DispatchError::BadOrigin);
 
 		assert!(
 			pallet_bounties::Bounties::<Runtime>::get(id).is_some(),
 			"the proposal survives rejected close attempts",
 		);
-	});
-}
-
-/// prime is not the only hand on the brake. A referendum won on the canceller
-/// track stops another one without a prime signature anywhere.
-#[test]
-fn canceller_track_cancels_referendum() {
-	new_test_ext().execute_with(|| {
-		let submitter = Sr25519Keyring::Alice.to_account_id();
-		let index = ongoing_referendum(&submitter);
-
-		assert_ok!(Referenda::cancel(
-			RuntimeOrigin::from(pallet_custom_origins::Origin::ReferendumCanceller),
-			index,
-		));
-
-		assert!(matches!(
-			ReferendumInfoFor::<Runtime>::get(index),
-			Some(ReferendumInfo::Cancelled(..)),
-		));
-	});
-}
-
-#[test]
-fn killer_track_kills_referendum_and_slashes_both_deposits() {
-	new_test_ext().execute_with(|| {
-		let submitter = Sr25519Keyring::Alice.to_account_id();
-		let index = ongoing_referendum(&submitter);
-		let deposits = Balances::reserved_balance(&submitter);
-		assert!(deposits > 0);
-
-		assert_ok!(Referenda::kill(
-			RuntimeOrigin::from(pallet_custom_origins::Origin::ReferendumKiller),
-			index,
-		));
-
-		assert!(matches!(
-			ReferendumInfoFor::<Runtime>::get(index),
-			Some(ReferendumInfo::Killed(_)),
-		));
-		assert_eq!(Balances::free_balance(&submitter), FUNDS - deposits);
 	});
 }
 
@@ -299,5 +237,39 @@ fn neither_brake_track_stands_in_for_the_other() {
 		);
 
 		assert_ongoing(index);
+	});
+}
+
+#[test]
+#[allow(deprecated)]
+fn only_root_can_remove_a_local_spend_approval() {
+	new_test_ext().execute_with(|| {
+		let key = install_prime();
+		let spender = RuntimeOrigin::from(pallet_custom_origins::Origin::SmallSpender);
+		let beneficiary = Sr25519Keyring::Alice.to_account_id();
+		let id = Treasury::proposal_count();
+		assert_ok!(Treasury::spend_local(spender.clone(), UNIT, beneficiary.into()));
+		assert!(Treasury::approvals().contains(&id));
+
+		assert_noop!(Treasury::remove_approval(RuntimeOrigin::signed(key), id), DispatchError::BadOrigin);
+		assert_noop!(Treasury::remove_approval(spender, id), DispatchError::BadOrigin);
+		assert_ok!(Treasury::remove_approval(RuntimeOrigin::root(), id));
+		assert!(!Treasury::approvals().contains(&id));
+	});
+}
+
+#[test]
+fn only_root_can_void_a_pending_spend() {
+	new_test_ext().execute_with(|| {
+		let key = install_prime();
+		let spender = RuntimeOrigin::from(pallet_custom_origins::Origin::SmallSpender);
+		let beneficiary = Sr25519Keyring::Alice.to_account_id();
+		let id = pallet_treasury::SpendCount::<Runtime>::get();
+		assert_ok!(Treasury::spend(spender.clone(), Box::new(()), UNIT, Box::new(beneficiary), None));
+
+		assert_noop!(Treasury::void_spend(RuntimeOrigin::signed(key), id), DispatchError::BadOrigin);
+		assert_noop!(Treasury::void_spend(spender, id), DispatchError::BadOrigin);
+		assert_ok!(Treasury::void_spend(RuntimeOrigin::root(), id));
+		assert!(!pallet_treasury::Spends::<Runtime>::contains_key(id));
 	});
 }

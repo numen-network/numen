@@ -341,7 +341,6 @@ fn no_other_track_replaces_runtime_code() {
 	});
 }
 
-/// The prime key holds the brakes, not the code.
 #[test]
 fn the_prime_key_cannot_replace_runtime_code() {
 	ext_accepting_an_upgrade().execute_with(|| {

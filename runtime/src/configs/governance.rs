@@ -10,8 +10,7 @@ use alloc::borrow::Cow;
 use frame_support::{
 	parameter_types,
 	traits::{
-		ConstU32, Contains, EitherOf, EitherOfDiverse, EnsureOrigin, EnsureOriginWithArg,
-		OriginTrait,
+		ConstU32, Contains, EitherOf, EnsureOrigin, EnsureOriginWithArg, OriginTrait,
 	},
 };
 use frame_system::{EnsureSigned, RawOrigin};
@@ -581,8 +580,8 @@ impl pallet_referenda::Config for Runtime {
 	type Scheduler = Scheduler;
 	type Currency = Balances;
 	type SubmitOrigin = EnsureSubmitter;
-	type CancelOrigin = EitherOfDiverse<pallet_prime::EnsurePrime<Runtime>, ReferendumCanceller>;
-	type KillOrigin = EitherOfDiverse<pallet_prime::EnsurePrime<Runtime>, ReferendumKiller>;
+	type CancelOrigin = ReferendumCanceller;
+	type KillOrigin = ReferendumKiller;
 	type Slash = Treasury;
 	type Votes = pallet_conviction_voting::VotesOf<Runtime>;
 	type Tally = pallet_conviction_voting::TallyOf<Runtime>;
