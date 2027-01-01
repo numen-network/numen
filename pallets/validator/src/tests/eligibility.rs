@@ -371,8 +371,7 @@ fn set_id_moves_preserve_overlapping_sources_and_saturate_destinations() {
 #[test]
 fn eviction_keeps_anchor_and_evidence_until_the_next_set_is_finalized() {
 	with_validators(|| {
-		assert!(Validator::record_legacy_equivocation(0, &BOB));
-		assert!(!Validator::record_legacy_equivocation(0, &BOB));
+		EquivocatedSetIds::<Test>::insert(0, BOB, ());
 		let mut remaining = crate::MAX_EQUIVOCATION_RETIRES_PER_SESSION;
 		assert!(!Validator::evict_grandpa_set(0, &mut remaining));
 		assert!(GrandpaAuthoritySets::<Test>::contains_key(0));

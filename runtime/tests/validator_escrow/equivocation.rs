@@ -434,7 +434,7 @@ fn with_historical_report(test: impl FnOnce(u64, u32)) {
 	});
 }
 
-pub(crate) fn seed_legacy_predecessor(proof: &sp_session::MembershipProof) {
+fn seed_legacy_predecessor(proof: &sp_session::MembershipProof) {
 	let previous = proof.session - 1;
 	let key = GrandpaId::from(Ed25519Keyring::Charlie.public());
 	let entries = [(Sr25519Keyring::Charlie.to_account_id(), key.clone())];

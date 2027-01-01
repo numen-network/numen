@@ -191,7 +191,7 @@ fn with_unanchored_weight_change(test: impl FnOnce(&mut Vec<AccountId>, u64)) {
 		assert_ok!(Validator::lock(RuntimeOrigin::signed(BOB), bond));
 		seat_initial_validators(&[ALICE, BOB]);
 		// A migrated set-specific report must survive reassignment of subsequent IDs.
-		Validator::record_legacy_equivocation(0, &BOB);
+		EquivocatedSetIds::<Test>::insert(0, BOB, ());
 		assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE), weight_unit()));
 		let mut queued = vec![ALICE, BOB];
 		run_to_block(period);
