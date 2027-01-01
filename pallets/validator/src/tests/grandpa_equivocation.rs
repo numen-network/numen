@@ -83,7 +83,7 @@ fn report_equivocation_deduplicates_per_account_key_and_legacy_set_without_bloat
 		assert_eq!(crate::EquivocatedAccountKeys::<Test>::iter().count(), 2);
 		assert_eq!(EquivocatedSetIds::<Test>::iter().count(), 0);
 
-		Validator::record_legacy_equivocation(2, &ALICE);
+		EquivocatedSetIds::<Test>::insert(2, ALICE, ());
 		assert!(Validator::is_known_equivocation(2, &ALICE, &grandpa_id(ALICE)));
 		assert!(!Validator::is_known_equivocation(3, &ALICE, &grandpa_id(ALICE)));
 		assert!(!Validator::report_equivocation(2, &ALICE, &rotated_grandpa_id(ALICE, 1)));
@@ -1505,7 +1505,7 @@ fn the_last_retirement_slot_covers_one_legacy_or_queued_report() {
 				[ALICE, BOB, CHARLIE].iter().map(|who| (who, grandpa_id(*who))),
 			);
 			for who in [ALICE, CHARLIE].into_iter().take(legacy) {
-				assert!(Validator::record_legacy_equivocation(0, &who));
+				EquivocatedSetIds::<Test>::insert(0, who, ());
 			}
 			if queued {
 				assert!(Validator::report_equivocation(0, &CHARLIE, &grandpa_id(CHARLIE)));
@@ -1646,7 +1646,7 @@ fn shared_key_staggered_retirement_preserves_ban_until_highest_set_and_clears_pr
 			vec![(ALICE, grandpa_id(ALICE), w), (CHARLIE, shared_key.clone(), w)],
 		);
 		CurrentSetId::set(1);
-		Validator::record_legacy_equivocation(1, &DAVE);
+		EquivocatedSetIds::<Test>::insert(1, DAVE, ());
 
 		assert!(Validator::report_equivocation(0, &BOB, &shared_key));
 		assert_eq!(crate::EquivocatedAccountKeys::<Test>::get((BOB, shared_key.clone())), Some(1));

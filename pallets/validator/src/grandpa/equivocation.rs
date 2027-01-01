@@ -415,16 +415,6 @@ impl<T: Config> Pallet<T> {
 			|| EquivocatedSetIds::<T>::contains_key(set_id, &pair.0)
 	}
 
-	/// Record a pre-upgrade equivocation entry for `(set_id, who)` during storage migration.
-	/// Return true only when a new entry was inserted.
-	pub fn record_legacy_equivocation(set_id: SetId, who: &T::AccountId) -> bool {
-		if EquivocatedSetIds::<T>::contains_key(set_id, who) {
-			return false;
-		}
-		EquivocatedSetIds::<T>::insert(set_id, who, ());
-		true
-	}
-
 	/// Deduplicate and slash a proven GRANDPA equivocation for `(set_id, authority_id)`
 	/// owned by `who`, returning `false` when already processed.
 	pub(crate) fn report_equivocation(
