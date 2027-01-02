@@ -1,7 +1,7 @@
 [package]
 name = "numen-runtime"
 description = "Numen runtime built on Polkadot SDK."
-version = "1.4.0"
+version = "1.5.0"
 license.workspace = true
 authors.workspace = true
 homepage.workspace = true
