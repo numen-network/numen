@@ -4,7 +4,7 @@
 use codec::Decode;
 use frame_support::{
 	parameter_types,
-	traits::{ConstU128, ConstU32, ConstU64, Get},
+	traits::{ConstU128, ConstU32, Get},
 	weights::Weight,
 	PalletId,
 };
@@ -14,7 +14,7 @@ use sp_runtime::traits::{AccountIdConversion, ConvertInto};
 use super::{governance, TreasuryAccount, ValidatorPotAccount};
 use crate::{
 	AccountId, Balance, Balances, BlockNumber, Grandpa, Hash, Runtime, RuntimeEvent, Session,
-	SessionKeys, Timestamp, Treasury, Validator, DAYS, MINUTES, UNIT,
+	SessionKeys, Treasury, Validator, DAYS, MINUTES, UNIT,
 };
 
 parameter_types! {
@@ -164,7 +164,6 @@ impl pallet_validator::Config for Runtime {
 	type Currency = Balances;
 	type SessionInterface = ValidatorSessionAdapter;
 	type OnTreasuryDeposit = TreasuryDepositResync;
-	type TimeProvider = Timestamp;
 	type SessionPeriod = SessionPeriod;
 	type SessionOffset = SessionOffset;
 	type BondEscrow = ValidatorBondEscrowAccount;
@@ -178,7 +177,6 @@ impl pallet_validator::Config for Runtime {
 	type MaxValidators = ValidatorMaxCount;
 	type MaxVotesAncestries = ConstU32<64>;
 	type CommitAnchorInterval = ValidatorCommitAnchorInterval;
-	type StateChallengeDeadlineMs = ConstU64<60_000>;
 	type StateChallengeMaxBlockDelay = ConstU32<3>;
 	type StateDisputeWindow = ValidatorStateDisputeWindow;
 	type MaxStateProofNodes = ConstU32<2_048>;

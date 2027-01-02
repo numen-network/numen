@@ -7,7 +7,7 @@ use sc_client_api::BlockchainEvents;
 use sc_transaction_pool::TransactionPoolHandle;
 use sp_api::ProvideRuntimeApi;
 use sp_blockchain::{Error as ClientError, HeaderBackend};
-use sp_consensus::{BlockOrigin, SyncOracle};
+use sp_consensus::SyncOracle;
 use sp_consensus_grandpa::{AuthoritySignature, KEY_TYPE as GRANDPA_KEY_TYPE};
 use sp_core::{ed25519, H256};
 use sp_keystore::{Error as KeystoreError, KeystorePtr};
@@ -15,7 +15,7 @@ use sp_runtime::{traits::Header as HeaderT, OpaqueExtrinsic};
 use std::{
 	collections::BTreeMap,
 	sync::Arc,
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::Duration,
 };
 use tokio::time::Instant;
 
@@ -26,7 +26,6 @@ use super::common::{
 use crate::service::{FullBackend, FullClient};
 
 const LOG_TARGET: &str = "state-challenge";
-const HISTORICAL_SYNC_AGE_MS: u64 = 60_000;
 const ACTIVE_CHALLENGE_WINDOW_BLOCKS: BlockNumber = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 const KEY_REFRESH: Duration = Duration::from_secs(1);
@@ -64,12 +63,11 @@ impl ChallengeWindow {
 		&mut self,
 		io: &impl ChallengeIo,
 		head: Head,
-		depth: BlockNumber,
 		retry: &mut Option<Instant>,
 	) -> Vec<Head> {
 		let (mut hash, number) = head;
 		let mut chain = Vec::new();
-		for offset in 0..number.min(depth) {
+		for offset in 0..number.min(ACTIVE_CHALLENGE_WINDOW_BLOCKS) {
 			if offset > 0 {
 				let Ok(parent) = io.parent(hash) else {
 					schedule(retry, io.now() + RETRY_DELAY);
@@ -84,26 +82,12 @@ impl ChallengeWindow {
 	}
 }
 
-fn should_skip_historical_sync(origin: BlockOrigin, block_ts: u64, now_ms: u64) -> bool {
-	matches!(origin, BlockOrigin::NetworkInitialSync)
-		&& (block_ts == 0 || now_ms.saturating_sub(block_ts) > HISTORICAL_SYNC_AGE_MS)
-}
-
 trait ChallengeIo {
 	fn now(&self) -> Instant {
 		Instant::now()
 	}
 	fn best(&self) -> Head;
 	fn syncing(&self) -> bool;
-	fn block_timestamp(&self, hash: H256) -> Result<u64, ClientError>;
-	fn historical(&self, hash: H256, origin: BlockOrigin) -> Result<bool, ClientError> {
-		if origin != BlockOrigin::NetworkInitialSync || !self.supported(hash)? {
-			return Ok(false);
-		}
-		let timestamp = self.block_timestamp(hash)?;
-		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-		Ok(should_skip_historical_sync(origin, timestamp, now.as_millis() as u64))
-	}
 	fn parent(&self, hash: H256) -> Result<H256, ClientError>;
 	fn supported(&self, hash: H256) -> Result<bool, ClientError>;
 	fn discover(&self, hash: H256, number: BlockNumber) -> Result<Vec<Assignment>, ClientError>;
@@ -132,10 +116,6 @@ impl ChallengeIo for ClientIo {
 
 	fn syncing(&self) -> bool {
 		self.sync_oracle.is_major_syncing()
-	}
-
-	fn block_timestamp(&self, hash: H256) -> Result<u64, ClientError> {
-		Ok(self.client.runtime_api().block_timestamp(hash)?)
 	}
 
 	fn parent(&self, hash: H256) -> Result<H256, ClientError> {
@@ -189,8 +169,6 @@ struct ChallengeService {
 	refresh_at: Option<Instant>,
 	retry_at: Option<Instant>,
 	pool_wait: Option<(H256, Instant)>,
-	historical_head: Option<H256>,
-	retry_historical: Option<H256>,
 }
 
 fn schedule(deadline: &mut Option<Instant>, at: Instant) {
@@ -277,7 +255,7 @@ impl ChallengeBlock {
 }
 
 impl ChallengeService {
-	async fn reconcile(&mut self, io: &impl ChallengeIo, origin: Option<BlockOrigin>) {
+	async fn reconcile(&mut self, io: &impl ChallengeIo) {
 		let (best, number) = io.best();
 		let now = io.now();
 		if io.syncing() {
@@ -286,30 +264,8 @@ impl ChallengeService {
 			self.retry_at = Some(self.retry_at.filter(|at| *at > now).unwrap_or(now + KEY_REFRESH));
 			return;
 		}
-		let retry_sync = self.retry_historical == Some(best);
-		if retry_sync && origin.is_none() && self.retry_at.is_some_and(|at| at > now) {
-			return;
-		}
-		self.retry_historical = None;
-		if let Some(origin) = origin.or(retry_sync.then_some(BlockOrigin::NetworkInitialSync)) {
-			match io.historical(best, origin) {
-				Ok(historical) => self.historical_head = historical.then_some(best),
-				Err(_) => {
-					self.retry_historical = Some(best);
-					self.retry_at = Some(now + RETRY_DELAY);
-					return;
-				},
-			}
-		}
-		// The first child can answer its parent even after the wall-clock deadline.
-		let depth = if self.historical_head == Some(best) {
-			1
-		} else {
-			self.historical_head = None;
-			ACTIVE_CHALLENGE_WINDOW_BLOCKS
-		};
 		let mut retry = None;
-		let chain = self.window.reconcile(io, (best, number), depth, &mut retry);
+		let chain = self.window.reconcile(io, (best, number), &mut retry);
 		let mut ready = false;
 		let mut waiting = self.pool_wait.filter(|(h, at)| *h == best && *at > now);
 		for &(hash, height) in chain.iter().rev() {
@@ -395,9 +351,9 @@ pub async fn run_state_challenge_service(
 	let mut finalities = client.finality_notification_stream();
 	let io = ClientIo { client, backend, pool, keystore, sync_oracle };
 	let mut service = ChallengeService::default();
-	service.reconcile(&io, None).await;
+	service.reconcile(&io).await;
 	loop {
-		let origin = tokio::select! {
+		tokio::select! {
 			biased;
 			_ = async {
 				if let Some(at) = service.retry_at {
@@ -405,20 +361,18 @@ pub async fn run_state_challenge_service(
 				} else {
 					futures::future::pending::<()>().await;
 				}
-			} => None,
+			} => {},
 			event = finalities.next() => {
 				if event.is_none() { break; }
-				None
 			},
 			event = imports.next() => {
 				let Some(batch) = event else { break };
-				let Some(latest) = batch.iter().rev().find(|event| event.is_new_best) else {
+				if !batch.iter().any(|event| event.is_new_best) {
 					continue;
-				};
-				Some(latest.origin)
+				}
 			},
-		};
-		service.reconcile(&io, origin).await;
+		}
+		service.reconcile(&io).await;
 	}
 	log::error!(target: LOG_TARGET, "state challenge notification stream terminated");
 }

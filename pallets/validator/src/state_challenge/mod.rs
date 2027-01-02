@@ -15,7 +15,7 @@ use codec::Encode;
 use frame_support::{
 	ensure,
 	pallet_prelude::DispatchResult,
-	traits::{Get, Time as _},
+	traits::Get,
 };
 use frame_system::pallet_prelude::{BlockNumberFor, HeaderFor};
 use sp_consensus_grandpa::{AuthorityId, AuthoritySignature};
@@ -29,7 +29,7 @@ pub(crate) use algorithm::MAX_TRIE_WALK_DEPTH;
 
 use crate::{
 	AnchoredFinality, Config, CurrentSessionSnapshot, Error, Event, KickReason, Pallet,
-	ProofNodesOf, RecentBlockTimestamps, SessionGrandpaOwner, SessionInterface, SessionSnapshot,
+	ProofNodesOf, SessionGrandpaOwner, SessionInterface, SessionSnapshot,
 	SessionValidatorInfo, SessionValidators, StateChallengeRecord, StateChallengeSlot,
 	StateProofInput, StateProofs, UnchallengedStateProof, ValidationMode, ValidatorBonds,
 	ValidatorStatus, VerifiedFraudChallengeCache, MAX_FORK_HASH_LAG_BLOCKS,
@@ -278,7 +278,10 @@ impl<T: Config> Pallet<T> {
 		}
 
 		ensure!(proof.challenge_block < now, Error::<T>::InvalidStateChallenge);
-		Self::check_state_challenge_deadline(proof.challenge_block, now, mode)?;
+		ensure!(
+			now.saturating_sub(proof.challenge_block) <= T::StateChallengeMaxBlockDelay::get(),
+			Error::<T>::StateChallengeExpired,
+		);
 
 		let canonical_hash = frame_system::Pallet::<T>::block_hash(proof.challenge_block);
 		if canonical_hash != H256::zero() && canonical_hash == proof.block_hash {
@@ -316,37 +319,6 @@ impl<T: Config> Pallet<T> {
 			Error::<T>::InvalidStateChallenge,
 		);
 		Ok((who, false))
-	}
-
-	fn check_state_challenge_deadline(
-		challenge_block: BlockNumberFor<T>,
-		now: BlockNumberFor<T>,
-		mode: ValidationMode,
-	) -> Result<(), Error<T>> {
-		let block_delay = now.saturating_sub(challenge_block);
-		if block_delay <= One::one() {
-			return Ok(());
-		}
-		ensure!(
-			block_delay <= T::StateChallengeMaxBlockDelay::get(),
-			Error::<T>::StateChallengeExpired,
-		);
-		if mode.is_pool() {
-			return Ok(());
-		}
-		let now_ms = T::TimeProvider::now();
-		let next_block = challenge_block.saturating_add(One::one());
-		let baseline_ts = RecentBlockTimestamps::<T>::get()
-			.iter()
-			.filter(|(b, _)| *b == challenge_block || *b == next_block)
-			.map(|(_, ts)| *ts)
-			.max()
-			.ok_or(Error::<T>::StateChallengeExpired)?;
-		ensure!(
-			now_ms.saturating_sub(baseline_ts) <= T::StateChallengeDeadlineMs::get(),
-			Error::<T>::StateChallengeExpired,
-		);
-		Ok(())
 	}
 
 	pub(crate) fn do_submit_state_proof(

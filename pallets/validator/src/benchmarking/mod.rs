@@ -363,8 +363,7 @@ mod benchmarks {
 		let who: T::AccountId = account("challenger", 0, SEED);
 		let id = generate_grandpa_key();
 		seed_zero_active_bond::<T>(&who);
-		// Leave room for a full timestamp window even for the earliest challenge.
-		let start = T::SessionPeriod::get().max(RECENT_TIMESTAMP_WINDOW.into());
+		let start = T::SessionPeriod::get();
 		frame_system::Pallet::<T>::set_block_number(start);
 		Validator::<T>::record_session_snapshot_with(
 			1,
@@ -376,13 +375,9 @@ mod benchmarks {
 		let (session_index, b0, _) = Validator::<T>::challenge_blocks_for(&who)
 			.ok_or(BenchmarkError::Stop("challenge schedule unavailable"))?;
 		let block_hash = H256::repeat_byte(0xDD);
-		let now = b0.saturating_add(2u32.into());
+		let now = b0.saturating_add(T::StateChallengeMaxBlockDelay::get());
 		frame_system::Pallet::<T>::set_block_number(now);
 		frame_system::BlockHash::<T>::insert(b0, block_hash);
-		for offset in (1..=RECENT_TIMESTAMP_WINDOW).rev() {
-			Validator::<T>::on_finalize(now.saturating_sub(offset.into()));
-		}
-		assert_eq!(RecentBlockTimestamps::<T>::get().len(), RECENT_TIMESTAMP_WINDOW as usize);
 
 		let digest = H256::repeat_byte(0x42);
 		let b0_u32: u32 = b0.saturated_into();
@@ -610,14 +605,9 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn on_finalize_timestamp() -> Result<(), BenchmarkError> {
-		let mut entries = BoundedVec::default();
-		for i in 0..RECENT_TIMESTAMP_WINDOW {
-			let _ = entries.try_push((BlockNumberFor::<T>::from(i), u64::from(i) * 10_000));
-		}
-		RecentBlockTimestamps::<T>::put(entries);
+	fn clear_block_caches() {
 		InherentIncluded::<T>::put(true);
-		let now = BlockNumberFor::<T>::from(RECENT_TIMESTAMP_WINDOW);
+		let now = frame_system::Pallet::<T>::block_number();
 
 		#[block]
 		{
@@ -625,9 +615,7 @@ mod benchmarks {
 			Validator::<T>::on_finalize(now);
 		}
 
-		assert!(!InherentIncluded::<T>::get());
-		assert_eq!(RecentBlockTimestamps::<T>::get().len(), RECENT_TIMESTAMP_WINDOW as usize);
-		Ok(())
+		assert!(!InherentIncluded::<T>::exists());
 	}
 
 	impl_benchmark_test_suite!(Validator, crate::mock::new_test_ext(vec![]), crate::mock::Test);

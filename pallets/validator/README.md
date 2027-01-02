@@ -26,7 +26,7 @@ flowchart TB
         Unsigned["unsigned.rs (pool gate, pre_dispatch)"]
         Session["session.rs (SessionManager, snapshots)"]
         Grandpa["grandpa/ (commits, votes, sets, forced window, equivocation)"]
-        StateMod["state_challenge/mod.rs (schedule, deadlines, fraud)"]
+        StateMod["state_challenge/mod.rs (schedule, proof window, fraud)"]
         Rewards["rewards.rs (qualification, payouts, circuit breakers)"]
         Escrow["escrow.rs (bonds, unbonding, slash)"]
         StateAlgo["state_challenge/algorithm.rs (storage-free 128-step walk)"]
@@ -76,10 +76,10 @@ flowchart TB
 | `src/grandpa/votes.rs` | Individual precommit vote and stall-mode prevote classification and verification, epoch-scoped canonical hash caching, and bounded stall evidence pruning. |
 | `src/grandpa/equivocation.rs` | Equivocation proof verification with single-pass caching, key-ownership proof generation, compromised-key banning, deduplication, and bounded retirement. |
 | `src/state_challenge/algorithm.rs` | Storage-free 128-step `LayoutV1` state-trie random walk and staggered slot scheduling shared by the WASM runtime and native nodes. |
-| `src/state_challenge/mod.rs` | Challenge schedule queries, deadline checks (`H+1` and wall clock), fraud-proof verification and slashing, and dispute-window pruning. |
+| `src/state_challenge/mod.rs` | Challenge scheduling, the three-block proof window, fraud-proof verification and slashing, and dispute-window pruning. |
 | `src/try_state.rs` | `try-runtime` and test invariant suite verifying escrow balances, unbonding queues, validator queues, snapshots, GRANDPA sets, forced windows, and stall cache refcounts. |
-| `src/weights.rs` | `WeightInfo` trait and conservative placeholder weights pending benchmark calibration. |
-| `src/benchmarking/` | `frame-benchmarking` v2 worst-case benchmarks for extrinsics and block timestamp finalization. |
+| `src/weights.rs` | Benchmark-generated weights. The reference measurements for `submit_state_proof` and `clear_block_caches` include timestamp tracking costs. |
+| `src/benchmarking/` | `frame-benchmarking` v2 worst-case benchmarks for extrinsics and per-block cache cleanup. |
 | `src/mock.rs` & `src/tests/` | Mock runtime, deterministic ed25519 signers, in-memory `LayoutV1` tries, and unit test suites grouped by subsystem. |
 
 ## Calls and Intake Channels
@@ -97,5 +97,6 @@ Wiring `pallet-validator` into a runtime requires four pieces.
 
 - **Adapter traits.** Implement `SessionInterface` and `GrandpaInterface` to bridge `pallet-session`, `pallet-grandpa`, and `pallet-session::historical`. Implement `OnTreasuryDeposit` to resync inactive treasury issuance after slashes or unallocated reward transfers.
 - **Session and GRANDPA hooks.** Wire `Pallet<T>` as `pallet_session::Config::SessionManager`. Forward `on_genesis_session` and `on_new_session` to `on_genesis_grandpa_session` and `on_new_grandpa_session`. Route GRANDPA equivocation reports through `check_equivocation_evidence` and `process_equivocation_evidence`.
-- **Identity and time.** Configure `IdentityGate` for validator entry checks. Provide `TimeProvider` (`frame_support::traits::Time<Moment = u64>`) for state-challenge wall-clock deadlines.
+- **Validator eligibility.** Configure `IdentityGate` for validator entry checks.
+- **State proof window.** Set `StateChallengeMaxBlockDelay` to 3. A proof for block `H` can land in `H + 1`, `H + 2`, or `H + 3`, regardless of the time between blocks.
 - **Node queries.** Expose read helpers such as `quality_status`, `challenges_at_block`, `unchallenged_state_proofs`, `classify_grandpa_vote`, `classify_stall_prevote`, `classify_anchor_inherent`, `grandpa_set_authorities`, and `protocol_limits` through runtime APIs. Reuse `state_challenge` and `CommitAncestryChain` in native node services.

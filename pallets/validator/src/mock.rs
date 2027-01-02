@@ -3,7 +3,7 @@ use crate::{GrandpaInterface, SessionInterface, SetIdShift};
 use codec::Encode;
 use frame_support::{
 	derive_impl, parameter_types,
-	traits::{ConstU128, ConstU32, ConstU64, Contains, Get, Hooks, Time},
+	traits::{ConstU128, ConstU32, ConstU64, Contains, Get, Hooks},
 };
 use finality_grandpa::SignedPrecommit;
 use sp_consensus_grandpa::{
@@ -90,7 +90,6 @@ parameter_types! {
 	pub static NextGrandpaKeys: alloc::collections::BTreeMap<AccountId, AuthorityId> =
 		alloc::collections::BTreeMap::new();
 	pub static QueuedGrandpaKeys: alloc::vec::Vec<(AccountId, AuthorityId)> = alloc::vec::Vec::new();
-	pub static CurrentTimestampMs: u64 = 10_000;
 	pub static TreasuryDepositCount: u32 = 0;
 	pub static UnqualifiedIdentities: alloc::collections::BTreeSet<AccountId> =
 		alloc::collections::BTreeSet::new();
@@ -376,15 +375,6 @@ impl crate::OnTreasuryDeposit for MockTreasuryDeposit {
 	}
 }
 
-pub struct MockTime;
-impl Time for MockTime {
-	type Moment = u64;
-
-	fn now() -> u64 {
-		CurrentTimestampMs::get()
-	}
-}
-
 pub struct MockIdentityGate;
 impl Contains<AccountId> for MockIdentityGate {
 	fn contains(who: &AccountId) -> bool {
@@ -423,7 +413,6 @@ impl pallet_validator::Config for Test {
 	type Currency = Balances;
 	type SessionInterface = MockSession;
 	type OnTreasuryDeposit = MockTreasuryDeposit;
-	type TimeProvider = MockTime;
 	type SessionPeriod = ConstU64<20>;
 	type SessionOffset = ConstU64<0>;
 	type BondEscrow = ConstU64<BOND_ESCROW>;
@@ -437,7 +426,6 @@ impl pallet_validator::Config for Test {
 	type MaxValidators = ConstU32<8>;
 	type MaxVotesAncestries = ConstU32<16>;
 	type CommitAnchorInterval = ConstU64<10>;
-	type StateChallengeDeadlineMs = ConstU64<60_000>;
 	type StateChallengeMaxBlockDelay = ConstU64<3>;
 	type StateDisputeWindow = ConstU64<60>;
 	type MaxStateProofNodes = ConstU32<2_048>;
@@ -470,7 +458,6 @@ pub fn new_test_ext(balances: Vec<(AccountId, Balance)>) -> sp_io::TestExternali
 	MockHistoricalRoots::set(alloc::collections::BTreeMap::new());
 	NextGrandpaKeys::set(alloc::collections::BTreeMap::new());
 	QueuedGrandpaKeys::set(alloc::vec::Vec::new());
-	CurrentTimestampMs::set(10_000);
 	TreasuryDepositCount::set(0);
 
 	let mut t = frame_system::GenesisConfig::<Test>::default()
@@ -493,9 +480,8 @@ pub fn new_test_ext(balances: Vec<(AccountId, Balance)>) -> sp_io::TestExternali
 	ext
 }
 
-/// Advance block by block using the real hook order (`on_finalize(prev)` ->
-/// `System::initialize(next)` -> `on_initialize(next)` -> timestamp inherent).
-pub fn run_to_block_with_step(target: u64, step_ms: u64) {
+/// Advance to the target block with the validator and system hooks in runtime order.
+pub fn run_to_block(target: u64) {
 	while System::block_number() < target {
 		let prev = System::block_number();
 		Validator::on_finalize(prev);
@@ -513,12 +499,7 @@ pub fn run_to_block_with_step(target: u64, step_ms: u64) {
 		let next = prev + 1;
 		System::initialize(&next, &block_hash_for(prev), &Default::default());
 		Validator::on_initialize(next);
-		CurrentTimestampMs::set(CurrentTimestampMs::get().saturating_add(step_ms));
 	}
-}
-
-pub fn run_to_block(target: u64) {
-	run_to_block_with_step(target, 10_000);
 }
 
 fn rotate_session_state(

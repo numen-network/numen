@@ -14,6 +14,7 @@ pub mod configs;
 pub mod dispatch_precompile;
 pub mod identity_info;
 pub mod inherent_checks;
+mod migrations;
 pub mod weights;
 
 extern crate alloc;

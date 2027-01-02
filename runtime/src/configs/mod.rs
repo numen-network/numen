@@ -101,6 +101,8 @@ impl frame_system::Config for Runtime {
 	type BlockHashCount = BlockHashCount;
 	/// The weight of database operations that the runtime can invoke.
 	type DbWeight = RocksDbWeight;
+	/// Drop the validator timestamp cache on the first upgrade from storage version 1.
+	type SingleBlockMigrations = crate::migrations::RemoveValidatorTimestamps;
 	/// Version of the runtime.
 	type Version = Version;
 	/// The data to be stored in an account.
