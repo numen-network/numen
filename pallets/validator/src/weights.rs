@@ -49,7 +49,7 @@ pub trait WeightInfo {
 	fn challenge_state_proof() -> Weight;
 	fn challenge_state_proof_input(n: u32, ) -> Weight;
 	fn force_slash_and_kick(v: u32, ) -> Weight;
-	fn on_finalize_timestamp() -> Weight;
+	fn clear_block_caches() -> Weight;
 }
 
 /// Weights for `pallet_validator` using the Substrate node and recommended hardware.
@@ -372,7 +372,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `Timestamp::Now` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
 	/// Storage: `Validator::RecentBlockTimestamps` (r:1 w:1)
 	/// Proof: `Validator::RecentBlockTimestamps` (`max_values`: Some(1), `max_size`: Some(97), added: 592, mode: `MaxEncodedLen`)
-	fn on_finalize_timestamp() -> Weight {
+	fn clear_block_caches() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `93`
 		//  Estimated: `1582`
@@ -702,7 +702,7 @@ impl WeightInfo for () {
 	/// Proof: `Timestamp::Now` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
 	/// Storage: `Validator::RecentBlockTimestamps` (r:1 w:1)
 	/// Proof: `Validator::RecentBlockTimestamps` (`max_values`: Some(1), `max_size`: Some(97), added: 592, mode: `MaxEncodedLen`)
-	fn on_finalize_timestamp() -> Weight {
+	fn clear_block_caches() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `93`
 		//  Estimated: `1582`

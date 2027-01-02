@@ -81,138 +81,51 @@ fn state_challenge_proof_omits_external_value_and_rejects_corrupt_proof() {
 
 #[test]
 #[allow(deprecated)]
-fn submit_state_proof_enforces_h_plus_1_and_wall_clock_deadline_boundaries() {
-	let bond = min_bond();
-	let period = session_period();
-	let deadline_ms = state_challenge_deadline_ms();
+fn state_proof_inclusion_is_limited_to_the_next_three_blocks() {
 	let max_delay = state_challenge_max_block_delay();
-	new_test_ext(vec![(ALICE, bond * 2)]).execute_with(|| {
-		assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE), bond));
-		seat_initial_validators(&[ALICE]);
-		let mut queued = vec![ALICE];
-
-		let (s0, b0, b1) = Validator::challenge_blocks_for(&ALICE).unwrap();
-		run_to_block(b0);
-		let h0 = block_hash_for(b0);
-		let d0 = H256::repeat_byte(0x11);
-		let sig0 = sign_state_proof(ALICE, s0, 0, b0 as u32, h0, d0);
-		let proof0 = StateProofInput {
-			session_index: s0,
-			slot: 0,
-			challenge_block: b0,
-			block_hash: h0,
-			digest: d0,
-		};
-		let call0 = build_state_proof_call(ALICE, s0, 0, b0, h0, d0);
-		assert_ok!(Validator::validate_unsigned(TransactionSource::Local, &call0));
-		assert_noop!(
-			Validator::submit_state_proof(RuntimeOrigin::none(), proof0.clone(), sig0.clone(), grandpa_id(ALICE)),
-			Error::<Test>::InvalidStateChallenge,
-		);
-		assert!(!StateProofs::<Test>::contains_key(s0, (0, ALICE)));
-
-		run_to_block_with_step(b0 + 1, deadline_ms + 25_000);
-		System::reset_events();
-		assert_ok!(Validator::submit_state_proof(RuntimeOrigin::none(), proof0, sig0, grandpa_id(ALICE)));
-		assert_eq!(
-			StateProofs::<Test>::get(s0, (0, ALICE)),
-			Some(crate::StateChallengeRecord {
-				challenge_block: b0,
-				block_hash: h0,
-				digest: d0,
-				submitted_at: b0 + 1,
-				challenged: false,
-			}),
-		);
-		System::assert_last_event(
-			Event::StateProofSubmitted {
-				who: ALICE,
-				session_index: s0,
-				slot: 0,
-				challenge_block: b0,
-				digest: d0,
+	assert_eq!(max_delay, 3);
+	for delay in 0..=max_delay + 1 {
+		with_pool_session(|session_index, _, challenge_block, _| {
+			let height = challenge_block + delay;
+			run_to_block(height);
+			let block_hash = block_hash_for(challenge_block);
+			let digest = H256::repeat_byte(0x11);
+			let call = build_state_proof_call(ALICE, session_index, 0, challenge_block, block_hash, digest);
+			let crate::Call::submit_state_proof { proof, signature, id } = call.clone() else {
+				unreachable!()
+			};
+			let submit = || Validator::submit_state_proof(RuntimeOrigin::none(), proof, signature, id);
+			if delay == 0 {
+				assert_ok!(Validator::validate_unsigned(TransactionSource::Local, &call));
+				assert_eq!(Validator::pre_dispatch(&call), Err(InvalidTransaction::Future.into()));
+				assert_noop!(submit(), Error::<Test>::InvalidStateChallenge);
+			} else if delay > max_delay {
+				assert_eq!(
+					Validator::validate_unsigned(TransactionSource::External, &call),
+					Err(InvalidTransaction::Stale.into()),
+				);
+				assert_eq!(Validator::pre_dispatch(&call), Err(InvalidTransaction::Stale.into()));
+				assert_noop!(submit(), Error::<Test>::StateChallengeExpired);
+			} else {
+				assert_ok!(Validator::validate_unsigned(TransactionSource::External, &call));
+				assert_ok!(Validator::pre_dispatch(&call));
+				assert_ok!(submit());
+				assert_eq!(
+					StateProofs::<Test>::get(session_index, (0, ALICE)),
+					Some(crate::StateChallengeRecord {
+						challenge_block,
+						block_hash,
+						digest,
+						submitted_at: height,
+						challenged: false,
+					}),
+				);
+				System::assert_last_event(
+					Event::StateProofSubmitted { who: ALICE, session_index, slot: 0, challenge_block, digest }.into(),
+				);
 			}
-			.into(),
-		);
-
-		// Even when H+1 jumps by 2 * deadline_ms past backdated H, H+2 measures against ts(H+1).
-		run_to_block_with_step(b1, 10_000);
-		run_to_block_with_step(b1 + 1, deadline_ms * 2);
-		run_to_block_with_step(b1 + 2, deadline_ms);
-		let h1 = block_hash_for(b1);
-		let d1 = H256::repeat_byte(0x22);
-		System::reset_events();
-		assert_ok!(Validator::submit_state_proof(
-			RuntimeOrigin::none(),
-			StateProofInput { session_index: s0, slot: 1, challenge_block: b1, block_hash: h1, digest: d1 },
-			sign_state_proof(ALICE, s0, 1, b1 as u32, h1, d1),
-			grandpa_id(ALICE),
-		));
-		assert_eq!(StateProofs::<Test>::get(s0, (1, ALICE)).map(|r| r.digest), Some(d1));
-		System::assert_last_event(
-			Event::StateProofSubmitted {
-				who: ALICE,
-				session_index: s0,
-				slot: 1,
-				challenge_block: b1,
-				digest: d1,
-			}
-			.into(),
-		);
-
-		run_to_block(period);
-		rotate_session(0, &mut queued);
-		let (s1, s1_b0, _) = Validator::challenge_blocks_for(&ALICE).unwrap();
-		run_to_block_with_step(s1_b0, 10_000);
-		run_to_block_with_step(s1_b0 + 1, deadline_ms * 2);
-		run_to_block_with_step(s1_b0 + 2, deadline_ms + 1);
-		let s1_h0 = block_hash_for(s1_b0);
-		let s1_d0 = H256::repeat_byte(0x33);
-		assert_noop!(
-			Validator::submit_state_proof(
-				RuntimeOrigin::none(),
-				StateProofInput { session_index: s1, slot: 0, challenge_block: s1_b0, block_hash: s1_h0, digest: s1_d0 },
-				sign_state_proof(ALICE, s1, 0, s1_b0 as u32, s1_h0, s1_d0),
-				grandpa_id(ALICE),
-			),
-			Error::<Test>::StateChallengeExpired,
-		);
-		assert!(!StateProofs::<Test>::contains_key(s1, (0, ALICE)));
-
-		run_to_block(period * 2);
-		rotate_session(1, &mut queued);
-		let (s2, s2_b0, _) = Validator::challenge_blocks_for(&ALICE).unwrap();
-		run_to_block_with_step(s2_b0, 1_000);
-		run_to_block_with_step(s2_b0 + max_delay, 1_000);
-		let s2_h0 = block_hash_for(s2_b0);
-		let s2_d0 = H256::repeat_byte(0x44);
-		assert_ok!(Validator::submit_state_proof(
-			RuntimeOrigin::none(),
-			StateProofInput { session_index: s2, slot: 0, challenge_block: s2_b0, block_hash: s2_h0, digest: s2_d0 },
-			sign_state_proof(ALICE, s2, 0, s2_b0 as u32, s2_h0, s2_d0),
-			grandpa_id(ALICE),
-		));
-		assert!(StateProofs::<Test>::contains_key(s2, (0, ALICE)));
-
-		run_to_block(period * 3);
-		rotate_session(2, &mut queued);
-		let (s3, s3_b0, _) = Validator::challenge_blocks_for(&ALICE).unwrap();
-		run_to_block_with_step(s3_b0, 1_000);
-		run_to_block_with_step(s3_b0 + max_delay + 1, 1_000);
-		let s3_h0 = block_hash_for(s3_b0);
-		let s3_d0 = H256::repeat_byte(0x55);
-		assert_noop!(
-			Validator::submit_state_proof(
-				RuntimeOrigin::none(),
-				StateProofInput { session_index: s3, slot: 0, challenge_block: s3_b0, block_hash: s3_h0, digest: s3_d0 },
-				sign_state_proof(ALICE, s3, 0, s3_b0 as u32, s3_h0, s3_d0),
-				grandpa_id(ALICE),
-			),
-			Error::<Test>::StateChallengeExpired,
-		);
-		assert!(!StateProofs::<Test>::contains_key(s3, (0, ALICE)));
-		assert_ok!(Validator::do_try_state());
-	});
+		});
+	}
 }
 
 #[test]
@@ -914,105 +827,6 @@ fn challenge_block_for_validator_enforces_min_period_and_offset_bounds() {
 		}
 		assert!(latest_first < earliest_second);
 	}
-}
-
-#[test]
-fn submit_state_proof_falls_back_to_h_timestamp_when_h_plus_1_regresses_and_expires_if_missing() {
-	let bond = min_bond();
-	let period = session_period();
-	let deadline_ms = state_challenge_deadline_ms();
-	new_test_ext(vec![(ALICE, bond * 2)]).execute_with(|| {
-		assert_ok!(Validator::lock(RuntimeOrigin::signed(ALICE), bond));
-		seat_initial_validators(&[ALICE]);
-		let mut queued = vec![ALICE];
-
-		// Slot 0 tests ts(H+1) < ts(H) falling back to ts(H) at exact deadline_ms.
-		let (s0, b0, b1) = Validator::challenge_blocks_for(&ALICE).unwrap();
-		run_to_block_with_step(b0, 10_000);
-		let ts_h0 = CurrentTimestampMs::get();
-		run_to_block_with_step(b0 + 1, 0);
-		CurrentTimestampMs::set(ts_h0 - 5_000);
-		run_to_block_with_step(b0 + 2, 0);
-		CurrentTimestampMs::set(ts_h0 + deadline_ms);
-		let h0 = block_hash_for(b0);
-		let d0 = H256::repeat_byte(0x7A);
-		System::reset_events();
-		assert_ok!(Validator::submit_state_proof(
-			RuntimeOrigin::none(),
-			StateProofInput {
-				session_index: s0,
-				slot: 0,
-				challenge_block: b0,
-				block_hash: h0,
-				digest: d0,
-			},
-			sign_state_proof(ALICE, s0, 0, b0 as u32, h0, d0),
-			grandpa_id(ALICE),
-		));
-		assert_eq!(StateProofs::<Test>::get(s0, (0, ALICE)).map(|r| r.digest), Some(d0));
-		System::assert_last_event(
-			Event::StateProofSubmitted {
-				who: ALICE,
-				session_index: s0,
-				slot: 0,
-				challenge_block: b0,
-				digest: d0,
-			}
-			.into(),
-		);
-
-		// Slot 1 tests ts(H+1) < ts(H) exceeding ts(H) + deadline_ms by 1 ms.
-		run_to_block_with_step(b1, 10_000);
-		let ts_h1 = CurrentTimestampMs::get();
-		run_to_block_with_step(b1 + 1, 0);
-		CurrentTimestampMs::set(ts_h1 - 5_000);
-		run_to_block_with_step(b1 + 2, 0);
-		CurrentTimestampMs::set(ts_h1 + deadline_ms + 1);
-		let h1 = block_hash_for(b1);
-		let d1 = H256::repeat_byte(0x7B);
-		assert_noop!(
-			Validator::submit_state_proof(
-				RuntimeOrigin::none(),
-				StateProofInput {
-					session_index: s0,
-					slot: 1,
-					challenge_block: b1,
-					block_hash: h1,
-					digest: d1,
-				},
-				sign_state_proof(ALICE, s0, 1, b1 as u32, h1, d1),
-				grandpa_id(ALICE),
-			),
-			Error::<Test>::StateChallengeExpired
-		);
-		assert!(!StateProofs::<Test>::contains_key(s0, (1, ALICE)));
-
-		// Missing RecentBlockTimestamps for both H and H+1 expires at H+2.
-		run_to_block(period);
-		rotate_session(0, &mut queued);
-		let (s1, s1_b0, _) = Validator::challenge_blocks_for(&ALICE).unwrap();
-		run_to_block_with_step(s1_b0 + 2, 1_000);
-		crate::RecentBlockTimestamps::<Test>::kill();
-		let s1_h0 = block_hash_for(s1_b0);
-		let s1_d0 = H256::repeat_byte(0x7C);
-		assert_noop!(
-			Validator::submit_state_proof(
-				RuntimeOrigin::none(),
-				StateProofInput {
-					session_index: s1,
-					slot: 0,
-					challenge_block: s1_b0,
-					block_hash: s1_h0,
-					digest: s1_d0,
-				},
-				sign_state_proof(ALICE, s1, 0, s1_b0 as u32, s1_h0, s1_d0),
-				grandpa_id(ALICE),
-			),
-			Error::<Test>::StateChallengeExpired
-		);
-		assert!(!StateProofs::<Test>::contains_key(s1, (0, ALICE)));
-		assert_ok!(Validator::do_try_state());
-	});
 }
 
 #[test]

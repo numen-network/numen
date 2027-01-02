@@ -115,7 +115,7 @@ fn submit_state_proofs_chronologically(
 	for (who, key) in validators {
 		let (session, b0, b1) = Validator::challenge_blocks_for(who).unwrap();
 		for (slot, height) in [(0u8, b0), (1, b1)] {
-			// Wait for the timestamp of the block following the challenge.
+			// System stores the challenge block hash when its child is initialized.
 			let submit_at = first.max(height + 2);
 			assert!(
 				submit_at - height
@@ -154,6 +154,74 @@ fn submit_state_proofs_chronologically(
 		parent = produce_block_with_inherents(parent, None, None, proofs).hash();
 		assert_eq!(System::block_number(), submit_at);
 	}
+}
+
+#[test]
+fn validator_upgrade_removes_only_the_timestamp_cache_once() {
+	use frame_support::{
+		storage::{storage_prefix, unhashed},
+		traits::{OnRuntimeUpgrade, StorageVersion},
+	};
+	type Migrations = <Runtime as frame_system::Config>::SingleBlockMigrations;
+
+	preset_ext(DEV_RUNTIME_PRESET).execute_with(|| {
+		let key = storage_prefix(b"Validator", b"RecentBlockTimestamps");
+		let db = <Runtime as frame_system::Config>::DbWeight::get();
+		produce_block_with_inherents(System::block_hash(0), None, None, vec![]);
+		assert!(!unhashed::exists(&key));
+		assert_storage_noop!({
+			StorageVersion::new(1).put::<Validator>();
+			unhashed::put(&key, &vec![(1u32, 10_000u64)]);
+			#[cfg(feature = "try-runtime")]
+			let state = Migrations::pre_upgrade().unwrap();
+			assert_eq!(Migrations::on_runtime_upgrade(), db.reads_writes(1, 2));
+			#[cfg(feature = "try-runtime")]
+			assert_ok!(Migrations::post_upgrade(state));
+			assert_eq!(StorageVersion::get::<Validator>(), StorageVersion::new(2));
+			assert!(!unhashed::exists(&key));
+		});
+		assert_storage_noop!(assert_eq!(Migrations::on_runtime_upgrade(), db.reads(1)));
+	});
+}
+
+#[test]
+fn executive_accepts_state_proofs_after_a_long_block_interval() {
+	preset_ext(DEV_RUNTIME_PRESET).execute_with(|| {
+		let alice = Sr25519Keyring::Alice.to_account_id();
+		let key = Ed25519Keyring::Alice;
+		let mut parent = produce_block_with_inherents(System::block_hash(0), None, None, vec![]).hash();
+		assert_ok!(Validator::lock(RuntimeOrigin::signed(alice.clone()), min_bond()));
+		while System::block_number() < session_period() {
+			parent = produce_block_with_inherents(parent, None, None, vec![]).hash();
+		}
+		let (session, challenge, _) = Validator::challenge_blocks_for(&alice).unwrap();
+		while System::block_number() <= challenge {
+			parent = produce_block_with_inherents(parent, None, None, vec![]).hash();
+		}
+		let proof = build_state_proof_xt(
+			session,
+			0,
+			challenge,
+			System::block_hash(challenge),
+			H256::repeat_byte(0x42),
+			key,
+			GrandpaId::from(key.public()),
+		);
+		assert_ok!(validate_tx(TransactionSource::External, proof.clone(), parent));
+
+		let height = System::block_number() + 1;
+		let header = Header::new(height, Default::default(), Default::default(), parent, Default::default());
+		let _ = Executive::initialize_block(&header);
+		let now = pallet_timestamp::Now::<Runtime>::get() + 95_139;
+		let timestamp = sp_runtime::generic::UncheckedExtrinsic::new_bare(
+			RuntimeCall::Timestamp(pallet_timestamp::Call::set { now }),
+		);
+		assert_ok!(Executive::apply_extrinsic(timestamp.into()).unwrap());
+		assert_ok!(Executive::apply_extrinsic(proof).unwrap());
+		let _ = Executive::finalize_block();
+		let record = pallet_validator::StateProofs::<Runtime>::get(session, (0, alice)).unwrap();
+		assert_eq!(record.submitted_at, challenge + 2);
+	});
 }
 
 #[test]

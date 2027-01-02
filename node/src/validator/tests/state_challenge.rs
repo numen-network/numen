@@ -12,42 +12,6 @@ use std::{
 };
 
 #[test]
-fn historical_sync_filter_honors_age_boundary_and_live_origins() {
-	let sync = BlockOrigin::NetworkInitialSync;
-	for now in [0, HISTORICAL_SYNC_AGE_MS] {
-		assert!(should_skip_historical_sync(sync, 0, now));
-		assert!(!should_skip_historical_sync(sync, 1, now));
-	}
-	let now = 2 * HISTORICAL_SYNC_AGE_MS;
-	assert!(!should_skip_historical_sync(sync, now + 1, now));
-	assert!(!should_skip_historical_sync(
-		BlockOrigin::ConsensusBroadcast,
-		0,
-		now
-	));
-	assert!(!should_skip_historical_sync(
-		BlockOrigin::NetworkInitialSync,
-		now - HISTORICAL_SYNC_AGE_MS,
-		now,
-	));
-	assert!(should_skip_historical_sync(
-		BlockOrigin::NetworkInitialSync,
-		now - HISTORICAL_SYNC_AGE_MS - 1,
-		now,
-	));
-	assert!(!should_skip_historical_sync(
-		BlockOrigin::NetworkBroadcast,
-		0,
-		now
-	));
-	assert!(!should_skip_historical_sync(
-		BlockOrigin::Own,
-		now - HISTORICAL_SYNC_AGE_MS - 1,
-		now
-	));
-}
-
-#[test]
 fn is_ancestor_of_checks_lineage_reverse_sibling_and_unknown_hashes() {
 	let mut tree = MockTreeBackend::default();
 	let h0 = tree.insert(0, H256::zero(), 0);
@@ -152,7 +116,6 @@ struct Script {
 	digests: RefCell<Vec<(H256, AccountId)>>,
 	submitted: RefCell<Vec<(H256, OpaqueExtrinsic)>>,
 	syncing: bool,
-	historical_reads: RefCell<VecDeque<Option<bool>>>,
 	missing_header: Option<H256>,
 	unsupported: bool,
 	fail_api: bool,
@@ -175,7 +138,7 @@ impl Script {
 			tree, first, now: Instant::now(), assignments: BTreeMap::new(), keys: vec![],
 			refreshes: Cell::default(), discovered: RefCell::default(), digests: RefCell::default(),
 			submitted: RefCell::default(), syncing: false, missing_header: None, unsupported: false,
-			historical_reads: RefCell::default(), landed_reads: RefCell::default(),
+			landed_reads: RefCell::default(),
 			best_after_submit: None,
 			fail_api: false, fail_discovery: false, fail_digest: Cell::default(),
 			sign_error: RefCell::default(), landed_queries: RefCell::default(), ready: true,
@@ -200,7 +163,7 @@ impl Script {
 	}
 
 	async fn run(&self, service: &mut ChallengeService) {
-		service.reconcile(self, None).await;
+		service.reconcile(self).await;
 	}
 
 	fn submissions(&self) -> Vec<H256> {
@@ -237,14 +200,6 @@ impl ChallengeIo for Script {
 		(info.best_hash, info.best_number)
 	}
 	fn syncing(&self) -> bool { self.syncing }
-	fn block_timestamp(&self, hash: H256) -> Result<u64, ClientError> {
-		assert_eq!(hash, self.best().0);
-		match self.historical_reads.borrow_mut().pop_front().unwrap_or(Some(true)) {
-			Some(true) => Ok(0),
-			Some(false) => Ok(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64),
-			None => Err(failed_read()),
-		}
-	}
 
 	fn parent(&self, hash: H256) -> Result<H256, ClientError> {
 		if self.missing_header == Some(hash) { return Err(failed_read()); }
@@ -325,21 +280,6 @@ async fn unsupported_api_concludes_discovery_without_a_retry() {
 	assert_eq!(service.window.blocks[&io.first].assignments, Some(vec![]));
 	assert!(io.discovered.borrow().is_empty());
 	assert!(service.retry_at.is_none());
-}
-
-#[tokio::test]
-async fn initial_sync_without_the_quality_api_skips_the_timestamp_and_retry() {
-	let mut io = Script::new();
-	io.unsupported = true;
-	io.historical_reads.get_mut().push_back(None);
-	let mut service = ChallengeService::default();
-	service.reconcile(&io, Some(BlockOrigin::NetworkInitialSync)).await;
-	assert_eq!(io.historical_reads.borrow().len(), 1);
-	assert_eq!(service.retry_historical, None);
-	assert_eq!(service.retry_at, None);
-	assert_eq!(service.historical_head, None);
-	assert_eq!(service.window.blocks[&io.first].assignments, Some(vec![]));
-	assert!(io.discovered.borrow().is_empty());
 }
 
 #[tokio::test]
@@ -664,64 +604,14 @@ async fn leaving_major_sync_rebuilds_the_window_without_an_import() {
 	io.syncing = true;
 	io.run(&mut service).await;
 	assert!(service.window.blocks.is_empty());
+	assert_eq!(service.retry_at, Some(io.now + KEY_REFRESH));
+	let second = io.extend();
+	let third = io.extend();
 	io.syncing = false;
-	io.now = service.retry_at.unwrap();
+	io.now += Duration::from_millis(95_139);
 	io.run(&mut service).await;
-	assert_eq!(io.discovered.borrow().as_slice(), [io.first, io.first]);
-	assert_eq!(io.submissions(), [io.first, io.first]);
-}
-
-#[tokio::test]
-async fn a_failed_sync_timestamp_is_retried_before_submitting_for_the_same_head() {
-	let mut io = Script::new();
-	let mut service = ChallengeService::default();
-	io.historical_reads.get_mut().extend([None, Some(false)]);
-	service.reconcile(&io, Some(BlockOrigin::NetworkInitialSync)).await;
-	assert_eq!(service.retry_at, Some(io.now + RETRY_DELAY));
-	assert!(io.discovered.borrow().is_empty());
-	assert!(io.submissions().is_empty());
-
-	let deadline = io.now + RETRY_DELAY;
-	io.now = deadline - Duration::from_nanos(1);
-	io.run(&mut service).await;
-	assert_eq!(service.retry_at, Some(deadline));
-	assert!(io.submissions().is_empty());
-	io.now = deadline;
-	io.run(&mut service).await;
-	assert!(io.historical_reads.borrow().is_empty());
-	assert_eq!(io.submissions(), [io.first]);
-	assert_eq!(service.retry_at, None);
-}
-
-#[tokio::test]
-async fn a_pending_timestamp_retry_does_not_classify_a_new_best_as_an_initial_sync_import() {
-	let mut io = Script::new();
-	let mut service = ChallengeService::default();
-	io.historical_reads.get_mut().push_back(None);
-	service.reconcile(&io, Some(BlockOrigin::NetworkInitialSync)).await;
-	let next = io.extend();
-	io.run(&mut service).await;
-	assert_eq!(io.submissions(), [next]);
-	assert_eq!(service.retry_at, None);
-}
-
-#[tokio::test]
-async fn finality_cannot_bypass_the_historical_import_guard_for_the_same_head() {
-	let mut io = Script::new();
-	let mut service = ChallengeService::default();
-	let best = io.extend();
-	io.assign(best);
-	service.reconcile(&io, Some(BlockOrigin::NetworkInitialSync)).await;
-	assert_eq!(io.submissions(), [best]);
-	assert_eq!(io.digests.borrow()[0].0, best);
-	io.run(&mut service).await;
-	assert_eq!(*io.discovered.borrow(), [best]);
-	assert_eq!(io.submissions(), [best]);
-	assert!(!service.window.blocks.contains_key(&io.first));
-	let next = io.extend();
-	service.reconcile(&io, Some(BlockOrigin::NetworkBroadcast)).await;
-	assert_eq!(io.submissions(), [best, next, next]);
-	assert!(service.window.blocks.contains_key(&io.first));
+	assert_eq!(io.discovered.borrow().as_slice(), [io.first, io.first, second, third]);
+	assert_eq!(io.submissions(), [io.first, third]);
 }
 
 #[tokio::test]

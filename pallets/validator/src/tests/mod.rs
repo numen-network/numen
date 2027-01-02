@@ -90,10 +90,6 @@ pub(super) fn min_active_for_offline_kick() -> u32 {
 	<Test as crate::Config>::MinActiveValidatorsForOfflineKick::get()
 }
 
-pub(super) fn state_challenge_deadline_ms() -> u64 {
-	<Test as crate::Config>::StateChallengeDeadlineMs::get()
-}
-
 pub(super) fn state_challenge_max_block_delay() -> u64 {
 	<Test as crate::Config>::StateChallengeMaxBlockDelay::get()
 }

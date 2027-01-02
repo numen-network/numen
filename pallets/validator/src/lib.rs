@@ -46,7 +46,7 @@ use frame_support::{
 	pallet_prelude::*,
 	traits::{
 		fungible::{Inspect as FungibleInspect, Mutate as FungibleMutate},
-		Contains, Currency, Get, Time,
+		Contains, Currency, Get,
 	},
 	BoundedVec,
 };
@@ -101,7 +101,6 @@ pub const fn stall_prevote_priority_floor(priority: TransactionPriority) -> Tran
 }
 
 pub(crate) const MAX_UNBONDING_BUCKETS_SCANNED: u32 = 64;
-pub(crate) const RECENT_TIMESTAMP_WINDOW: u32 = 8;
 pub(crate) const STALL_PREVOTE_RETENTION_SESSIONS: u32 = 6;
 pub(crate) const MAX_STALL_ROUND_LINEAR_DELTA: u64 = 32_700;
 pub(crate) const MAX_FORK_HASH_LAG_BLOCKS: u32 = 8;
@@ -253,7 +252,7 @@ pub type VerifiedCommitOf<T> =
 pub mod pallet {
 	use super::*;
 
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -275,9 +274,6 @@ pub mod pallet {
 
 		/// Callback resyncing inactive treasury issuance immediately after direct transfers.
 		type OnTreasuryDeposit: OnTreasuryDeposit;
-
-		/// Timestamp provider returning current block timestamp in milliseconds.
-		type TimeProvider: Time<Moment = u64>;
 
 		/// Session length in blocks.
 		#[pallet::constant]
@@ -328,10 +324,6 @@ pub mod pallet {
 		/// Target block interval between on-chain GRANDPA commit anchors.
 		#[pallet::constant]
 		type CommitAnchorInterval: Get<BlockNumberFor<Self>>;
-
-		/// Maximum wall-clock delay in milliseconds for state challenge responses past `H + 1`.
-		#[pallet::constant]
-		type StateChallengeDeadlineMs: Get<u64>;
 
 		/// Maximum block delay for state challenge responses.
 		#[pallet::constant]
@@ -616,14 +608,6 @@ pub mod pallet {
 		ValueQuery,
 	>;
 
-	/// Recent `(block_number, timestamp_ms)` pairs used for state-challenge wall-clock deadlines.
-	#[pallet::storage]
-	pub type RecentBlockTimestamps<T: Config> = StorageValue<
-		_,
-		BoundedVec<(BlockNumberFor<T>, u64), ConstU32<RECENT_TIMESTAMP_WINDOW>>,
-		ValueQuery,
-	>;
-
 	/// Transient per-block guard ensuring at most one validator quality inherent executes per block.
 	#[pallet::storage]
 	pub type InherentIncluded<T: Config> = StorageValue<_, bool, ValueQuery>;
@@ -829,7 +813,7 @@ pub mod pallet {
 		StallPrevoteAlreadyRecorded,
 		/// State challenge slot, session, or block height does not match schedule.
 		InvalidStateChallenge,
-		/// State challenge response arrived outside the allowed block or time window.
+		/// State challenge response arrived after the last eligible block.
 		StateChallengeExpired,
 		/// State challenge submission already exists for this slot and validator.
 		StateProofAlreadySubmitted,
@@ -853,18 +837,11 @@ pub mod pallet {
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
 		fn on_initialize(_now: BlockNumberFor<T>) -> Weight {
 			Self::clear_transient_block_caches();
-			T::WeightInfo::on_finalize_timestamp()
+			T::WeightInfo::clear_block_caches()
 		}
 
-		fn on_finalize(now: BlockNumberFor<T>) {
+		fn on_finalize(_now: BlockNumberFor<T>) {
 			Self::clear_transient_block_caches();
-			let ts = T::TimeProvider::now();
-			RecentBlockTimestamps::<T>::mutate(|entries| {
-				if entries.is_full() {
-					entries.remove(0);
-				}
-				let _ = entries.try_push((now, ts));
-			});
 		}
 
 		#[cfg(feature = "try-runtime")]
